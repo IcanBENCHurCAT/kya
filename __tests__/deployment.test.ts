@@ -1,10 +1,17 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { app } from "../src/app.js";
 import { resetX402Receipts } from "../src/middleware/x402.js";
+import { setActiveWatchlist, resetActiveWatchlist } from "../src/services/watchlist-updater.js";
+import { buildDefaultData } from "../src/services/ofac.js";
 
 describe("Phase 4 Deployment & Gateway Ingress Tests", () => {
   beforeEach(() => {
     resetX402Receipts();
+    setActiveWatchlist({ "OFAC-SDN": buildDefaultData() }, new Date().toISOString());
+  });
+
+  afterEach(() => {
+    resetActiveWatchlist();
   });
 
   describe("Developer Landing Page Endpoint Status", () => {

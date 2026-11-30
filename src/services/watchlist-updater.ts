@@ -52,6 +52,102 @@ const state: WatchlistState = {
   running: false,
 };
 
+let activeWatchlist: ListRegistry = {};
+let refreshTimer: ReturnType<typeof setInterval> | null = null;
+
+function countRegistryEntries(lists: ListRegistry): number {
+  let total = 0;
+  for (const key of Object.keys(lists)) {
+    const entries = lists[key];
+    if (Array.isArray(entries)) {
+      total += entries.length;
+    }
+  }
+  return total;
+}
+
+function syncRegistryInto(target: ListRegistry, source: ListRegistry): void {
+  if (!target || typeof target !== 'object' || target === source) return;
+  for (const key of Object.keys(source)) {
+    target[key] = source[key];
+  }
+}
+
+/**
+ * Get the shared module-level active watchlist registry (used by Node.js runtime).
+ */
+export function getActiveWatchlist(): ListRegistry {
+  return activeWatchlist;
+}
+
+/**
+ * Replace the shared module-level active watchlist registry and sync entry count state.
+ */
+export function setActiveWatchlist(lists: ListRegistry, lastUpdate?: string): ListRegistry {
+  activeWatchlist = lists && typeof lists === 'object' ? { ...lists } : {};
+  const total = countRegistryEntries(activeWatchlist);
+  state.totalEntries = total;
+  if (total === 0) {
+    state.lastUpdate = '';
+    state.lastUpdateSource = '';
+    state.version = '0.0.0';
+  } else {
+    if (lastUpdate) {
+      state.lastUpdate = lastUpdate;
+    } else if (!state.lastUpdate) {
+      state.lastUpdate = new Date().toISOString();
+    }
+    if (!state.lastUpdateSource) {
+      state.lastUpdateSource = 'in-memory';
+    }
+    if (!state.version || state.version === '0.0.0') {
+      state.version = state.lastUpdate.split('T')[0];
+    }
+  }
+  return activeWatchlist;
+}
+
+/**
+ * Reset the shared active watchlist registry and state (primarily for tests).
+ */
+export function resetActiveWatchlist(): void {
+  activeWatchlist = {};
+  state.lastUpdate = '';
+  state.lastUpdateSource = '';
+  state.totalEntries = 0;
+  state.version = '0.0.0';
+  state.running = false;
+}
+
+/**
+ * Start a background interval that refreshes watchlists periodically.
+ * Calls .unref() so Node/Vitest processes are never kept alive by the timer.
+ */
+export function startWatchlistRefreshScheduler(
+  intervalMs: number = 24 * 60 * 60 * 1000,
+): ReturnType<typeof setInterval> {
+  stopWatchlistRefreshScheduler();
+  refreshTimer = setInterval(() => {
+    refreshWatchlists(activeWatchlist, true).catch((err) => {
+      console.error('[Watchlist] Scheduled refresh failed:', err);
+    });
+  }, intervalMs);
+  if (typeof refreshTimer.unref === 'function') {
+    refreshTimer.unref();
+  }
+  return refreshTimer;
+}
+
+/**
+ * Stop the background watchlist refresh scheduler if running.
+ */
+export function stopWatchlistRefreshScheduler(): void {
+  if (refreshTimer) {
+    clearInterval(refreshTimer);
+    refreshTimer = null;
+  }
+}
+
 /**
  * Get current watchlist state.
  */
@@ -90,7 +186,7 @@ export function saveWatchlist(list: SanctionsList): void {
  * Returns the updated list, or null on failure.
  */
 export async function refreshWatchlists(
-  lists: ListRegistry,
+  lists: ListRegistry = activeWatchlist,
   force: boolean = false,
 ): Promise<Record<string, SanctionedEntry[]> | null> {
   if (state.running) {
@@ -101,19 +197,21 @@ export async function refreshWatchlists(
   state.running = true;
 
   try {
-    console.log('[Watchlist] Starting update...');
+    console.log(`[Watchlist] Starting update${force ? ' (forced)' : ''}...`);
 
     // Download from official source
     const entries = await downloadOFACSDN();
 
     // Build updated list
-    const now = new Date().toISOString().split('T')[0];
+    const nowIso = new Date().toISOString();
+    const now = nowIso.split('T')[0];
     const listName = 'OFAC-SDN';
 
     // Merge with existing data if available
     // Performance optimization: Direct Set population in single-pass for loops avoids allocating
     // intermediate string[] arrays via .map() and eliminates dead newEntries array allocations (~20% faster).
-    const existing = lists[listName] || [];
+    const safeLists = lists && typeof lists === 'object' ? lists : {};
+    const existing = safeLists[listName] || activeWatchlist[listName] || [];
     const existingIds = new Set<string>();
     for (let i = 0; i < existing.length; i++) {
       existingIds.add(existing[i].id);
@@ -140,7 +238,7 @@ export async function refreshWatchlists(
     const updatedList: SanctionsList = {
       name: listName,
       version: now,
-      lastUpdated: now,
+      lastUpdated: nowIso,
       totalEntries: entries.length,
       entries,
     };
@@ -148,15 +246,15 @@ export async function refreshWatchlists(
     // Save to disk
     saveWatchlist(updatedList);
 
-    // Update state
-    state.lastUpdate = new Date().toISOString();
+    // Update state with full ISO timestamp
+    state.lastUpdate = nowIso;
     state.lastUpdateSource = 'OFAC official';
     state.totalEntries = entries.length;
     state.version = now;
 
-    // Build updated registry
-    const updatedLists = { ...lists };
-    updatedLists[listName] = entries;
+    // Update shared singleton registry and keep caller-provided registry in sync
+    activeWatchlist = { ...activeWatchlist, ...safeLists, [listName]: entries };
+    syncRegistryInto(safeLists, activeWatchlist);
 
     // Log the update
     logUpdate({
@@ -167,7 +265,7 @@ export async function refreshWatchlists(
     });
 
     console.log(`[Watchlist] Update complete: ${entries.length} entries (added: ${addedCount}, removed: ${removedCount})`);
-    return updatedLists;
+    return activeWatchlist;
   } catch (err) {
     console.error('[Watchlist] Update failed:', err);
     logError(`Watchlist update failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -203,36 +301,45 @@ export function loadFallbackWatchlist(): SanctionsList {
 }
 
 /**
- * Initialize watchlist: load from disk or download fresh.
+ * Initialize watchlist: load from disk or download fresh, and populate singleton registry.
  */
-export async function initializeWatchlist(lists: ListRegistry, preferNetwork: boolean = false): Promise<ListRegistry> {
+export async function initializeWatchlist(
+  lists: ListRegistry = {},
+  preferNetwork: boolean = false,
+): Promise<ListRegistry> {
+  const safeLists = lists && typeof lists === 'object' ? lists : {};
+
   if (!preferNetwork) {
     // Try disk first
     const diskList = loadWatchlist();
     if (diskList) {
       console.log(`[Watchlist] Using cached list from disk (${diskList.totalEntries} entries).`);
       updateStateFromList(diskList, 'disk cache');
-      lists['OFAC-SDN'] = diskList.entries;
-      return lists;
+      activeWatchlist = { ...activeWatchlist, ...safeLists, 'OFAC-SDN': diskList.entries };
+      syncRegistryInto(safeLists, activeWatchlist);
+      return activeWatchlist;
     }
   }
 
   // Download from network
   console.log('[Watchlist] Fetching fresh sanctions data...');
-  const updated = await refreshWatchlists(lists);
+  const updated = await refreshWatchlists(safeLists, preferNetwork);
   if (updated) {
+    syncRegistryInto(safeLists, updated);
     return updated;
   }
 
   // Fallback to embedded data
   console.warn('[Watchlist] Fallback to embedded data.');
   const defaultEntries = buildDefaultData();
-  lists['OFAC-SDN'] = defaultEntries;
-  state.lastUpdate = new Date().toISOString().split('T')[0];
+  const nowIso = new Date().toISOString();
+  activeWatchlist = { ...activeWatchlist, ...safeLists, 'OFAC-SDN': defaultEntries };
+  syncRegistryInto(safeLists, activeWatchlist);
+  state.lastUpdate = nowIso;
   state.lastUpdateSource = 'embedded reference data';
-  state.totalEntries = defaultEntries.length;
+  state.totalEntries = countRegistryEntries(activeWatchlist);
   state.version = 'embedded';
-  return lists;
+  return activeWatchlist;
 }
 
 /**

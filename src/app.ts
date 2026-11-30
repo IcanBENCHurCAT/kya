@@ -506,9 +506,14 @@ async function main() {
 
   // Initialize watchlists asynchronously
   console.log("⬇️  Loading sanctions watchlists...");
-  initializeWatchlist({}, false).catch((err) =>
-    console.error("Watchlist init error:", err),
-  );
+  const {
+    getActiveWatchlist,
+    startWatchlistRefreshScheduler,
+    stopWatchlistRefreshScheduler,
+  } = await import("./services/watchlist-updater.js");
+  initializeWatchlist(getActiveWatchlist(), false)
+    .then(() => startWatchlistRefreshScheduler())
+    .catch((err) => console.error("Watchlist init error:", err));
 
   console.log(`\n✅ KYA service running on http://0.0.0.0:${PORT}`);
   console.log(`   Endpoints:`);
@@ -561,6 +566,7 @@ async function main() {
     if (isShuttingDown) return;
     isShuttingDown = true;
     console.log(`\n🛑 Received ${signal}. Starting graceful shutdown...`);
+    stopWatchlistRefreshScheduler();
 
     // Force exit after 10 seconds if connections are stuck
     const forceExitTimer = setTimeout(() => {

@@ -451,7 +451,9 @@ export function screenSanctions(
         const nationalIdsLower = (entry.nationalIdsLower ??= entry.nationalIds.map(id => id.toLowerCase().trim()));
         for (let i = 0; i < nationalIdsLower.length; i++) {
           const natIdTrimmedLower = nationalIdsLower[i];
-          if (targetTrimmedLower === natIdTrimmedLower) {
+          const colonIdx = natIdTrimmedLower.indexOf(':');
+          const bareNatId = colonIdx > 0 ? natIdTrimmedLower.slice(colonIdx + 1).trim() : '';
+          if (targetTrimmedLower === natIdTrimmedLower || (bareNatId && targetTrimmedLower === bareNatId)) {
             results.push({
               sanctionedId: entry.id,
               name: entry.name,

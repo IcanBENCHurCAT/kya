@@ -1,7 +1,16 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { app } from '../src/app.js';
+import { setActiveWatchlist, resetActiveWatchlist } from '../src/services/watchlist-updater.js';
+import { buildDefaultData } from '../src/services/ofac.js';
 
 describe('CORS Middleware Configuration', () => {
+  beforeEach(() => {
+    setActiveWatchlist({ 'OFAC-SDN': buildDefaultData() }, new Date().toISOString());
+  });
+
+  afterEach(() => {
+    resetActiveWatchlist();
+  });
   it('should include CORS headers for an allowed origin on OPTIONS preflight requests', async () => {
     const res = await app.request('/health', {
       method: 'OPTIONS',
