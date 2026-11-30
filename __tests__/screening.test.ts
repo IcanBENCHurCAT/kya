@@ -1514,15 +1514,24 @@ describe("Integration: Main App Screening Route Mounting & x402 Gate", () => {
   const validAddress =
     "EJV45NV63RXILAMNL4IRRLBJ2XDKDXJ4J4EH5TSGIUCKVDTMBVYQ53PYRU";
 
+  let prevAdminKey: string | undefined;
+
   beforeEach(async () => {
     clearAuditLog();
     clearWalletIdentities();
     const { resetX402Receipts } = await import("../src/middleware/x402.js");
     resetX402Receipts();
+    prevAdminKey = process.env.KYA_ADMIN_API_KEY;
+    process.env.KYA_ADMIN_API_KEY = "test-screening-admin-key";
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
+    if (prevAdminKey === undefined) {
+      delete process.env.KYA_ADMIN_API_KEY;
+    } else {
+      process.env.KYA_ADMIN_API_KEY = prevAdminKey;
+    }
   });
 
   it("should enforce x402 payment gate (402) on all screening routes without X-Payment header", async () => {
@@ -1603,6 +1612,7 @@ describe("Integration: Main App Screening Route Mounting & x402 Gate", () => {
       headers: {
         "Content-Type": "application/json",
         "X-Payment": "tx_int_register_ok",
+        Authorization: "Bearer test-screening-admin-key",
       },
       body: JSON.stringify({ address: validAddress, ownerName: "Alice" }),
     });
@@ -1613,6 +1623,7 @@ describe("Integration: Main App Screening Route Mounting & x402 Gate", () => {
       headers: {
         "Content-Type": "application/json",
         "X-Payment": "tx_int_register_bad",
+        Authorization: "Bearer test-screening-admin-key",
       },
       body: JSON.stringify({ address: "INVALID", ownerName: "Alice" }),
     });
@@ -1631,6 +1642,7 @@ describe("Integration: Main App Screening Route Mounting & x402 Gate", () => {
       headers: {
         "Content-Type": "application/json",
         "X-Payment": "tx_int_watchlist_refresh",
+        Authorization: "Bearer test-screening-admin-key",
       },
       body: JSON.stringify({ force: false }),
     });
@@ -1640,14 +1652,20 @@ describe("Integration: Main App Screening Route Mounting & x402 Gate", () => {
     // GET /api/v1/audit
     const auditRes = await app.request("/api/v1/audit", {
       method: "GET",
-      headers: { "X-Payment": "tx_int_audit" },
+      headers: {
+        "X-Payment": "tx_int_audit",
+        Authorization: "Bearer test-screening-admin-key",
+      },
     });
     expect(auditRes.status).toBe(200);
 
     // GET /api/v1/audit/summary
     const auditSummaryRes = await app.request("/api/v1/audit/summary", {
       method: "GET",
-      headers: { "X-Payment": "tx_int_audit_summary" },
+      headers: {
+        "X-Payment": "tx_int_audit_summary",
+        Authorization: "Bearer test-screening-admin-key",
+      },
     });
     expect(auditSummaryRes.status).toBe(200);
   });

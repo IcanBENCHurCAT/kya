@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { KarmaService, InMemoryKarmaStore, MAX_PROFILES_CAP, MAX_EVENTS_PER_AGENT_CAP } from '../src/services/karma.js';
 import { app } from '../src/app.js';
 import { resetX402Receipts } from '../src/middleware/x402.js';
@@ -160,6 +160,20 @@ describe('Karma Ledger & KarmaService', () => {
   });
 
   describe('Karma REST Endpoints', () => {
+    const originalAdminKey = process.env.KYA_ADMIN_API_KEY;
+
+    beforeEach(() => {
+      process.env.KYA_ADMIN_API_KEY = 'test-karma-admin-key';
+    });
+
+    afterEach(() => {
+      if (originalAdminKey === undefined) {
+        delete process.env.KYA_ADMIN_API_KEY;
+      } else {
+        process.env.KYA_ADMIN_API_KEY = originalAdminKey;
+      }
+    });
+
     it('should return HTTP 402 on GET /api/v1/karma/:address when X-Payment is missing', async () => {
       const res = await app.request('/api/v1/karma/TEST_AGENT_REST_1');
       expect(res.status).toBe(402);
@@ -201,6 +215,7 @@ describe('Karma Ledger & KarmaService', () => {
         headers: {
           'Content-Type': 'application/json',
           'X-Payment': 'tx_karma_post_123',
+          'Authorization': 'Bearer test-karma-admin-key',
         },
         body: JSON.stringify({
           agentAddress: validAddress,
@@ -223,6 +238,7 @@ describe('Karma Ledger & KarmaService', () => {
         headers: {
           'Content-Type': 'application/json',
           'X-Payment': 'tx_karma_invalid_payload_123',
+          'Authorization': 'Bearer test-karma-admin-key',
         },
         body: JSON.stringify({
           agentAddress: 'TEST_AGENT_REST_POST',
@@ -245,6 +261,7 @@ describe('Karma Ledger & KarmaService', () => {
           headers: {
             'Content-Type': 'application/json',
             'X-Payment': `tx_karma_invalid_amount_${i}`,
+            'Authorization': 'Bearer test-karma-admin-key',
           },
           body: JSON.stringify({
             agentAddress: validAddress,
@@ -268,6 +285,7 @@ describe('Karma Ledger & KarmaService', () => {
         headers: {
           'Content-Type': 'application/json',
           'X-Payment': 'tx_karma_oversized_reason',
+          'Authorization': 'Bearer test-karma-admin-key',
         },
         body: JSON.stringify({
           agentAddress: validAddress,
@@ -284,6 +302,7 @@ describe('Karma Ledger & KarmaService', () => {
         headers: {
           'Content-Type': 'application/json',
           'X-Payment': 'tx_karma_bad_txid',
+          'Authorization': 'Bearer test-karma-admin-key',
         },
         body: JSON.stringify({
           agentAddress: validAddress,
@@ -301,6 +320,7 @@ describe('Karma Ledger & KarmaService', () => {
         headers: {
           'Content-Type': 'application/json',
           'X-Payment': 'tx_karma_non_string_agent_addr',
+          'Authorization': 'Bearer test-karma-admin-key',
         },
         body: JSON.stringify({
           agentAddress: { malformed: true },
@@ -319,6 +339,7 @@ describe('Karma Ledger & KarmaService', () => {
         headers: {
           'Content-Type': 'application/json',
           'X-Payment': 'tx_karma_null_body',
+          'Authorization': 'Bearer test-karma-admin-key',
         },
         body: 'null',
       });

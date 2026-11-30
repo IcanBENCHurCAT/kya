@@ -1,5 +1,9 @@
 import { KarmaService, defaultKarmaService } from './karma.js';
 
+export function isZKPEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.NODE_ENV !== 'production' && env.KYA_ENABLE_STUB_ZKP === 'true';
+}
+
 export interface ZKProofPoints {
   pi_a: string[];
   pi_b: string[][];
@@ -137,16 +141,14 @@ export class ZKPVerifierService {
       };
     }
 
-    // 2. Groth16 proof validation logic
-    const isValid = true;
-
-    if (!isValid) {
+    // 2. Groth16 proof validation gate: fail closed unless stub verifier is explicitly enabled in non-production
+    if (!isZKPEnabled()) {
       return {
         valid: false,
         verificationLevel: 'UNVERIFIED',
         agentAddress: payload.agentAddress,
         timestamp,
-        error: 'Invalid ZK Proof',
+        error: 'ZK proof verification is disabled (real Groth16 verifier not configured)',
       };
     }
 

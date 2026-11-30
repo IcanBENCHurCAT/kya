@@ -168,22 +168,32 @@ describe("Algorand Wallet Analysis REST API Security Tests", () => {
           throw new Error("FATAL_SECRET_LEAK_IN_DB: password=supersecret");
         });
 
-      const res = await app.request("/api/v1/audit/summary", {
-        method: "GET",
-        headers: {
-          Accept: "application/json",
-          "X-Payment": "tx_wallet_test_uncaught_err",
-        },
-      });
+      const prevAdminKey = process.env.KYA_ADMIN_API_KEY;
+      process.env.KYA_ADMIN_API_KEY = "test-wallet-admin-key";
+      try {
+        const res = await app.request("/api/v1/audit/summary", {
+          method: "GET",
+          headers: {
+            Accept: "application/json",
+            "X-Payment": "tx_wallet_test_uncaught_err",
+            Authorization: "Bearer test-wallet-admin-key",
+          },
+        });
 
-      expect(res.status).toBe(500);
-      const json = await res.json();
-      expect(json.error).toBe("Internal Server Error");
-      expect(json.message).toBe("An unexpected error occurred while processing your request.");
-      expect(JSON.stringify(json)).not.toContain("supersecret");
-
-      spy.mockRestore();
-      consoleSpy.mockRestore();
+        expect(res.status).toBe(500);
+        const json = await res.json();
+        expect(json.error).toBe("Internal Server Error");
+        expect(json.message).toBe("An unexpected error occurred while processing your request.");
+        expect(JSON.stringify(json)).not.toContain("supersecret");
+      } finally {
+        if (prevAdminKey === undefined) {
+          delete process.env.KYA_ADMIN_API_KEY;
+        } else {
+          process.env.KYA_ADMIN_API_KEY = prevAdminKey;
+        }
+        spy.mockRestore();
+        consoleSpy.mockRestore();
+      }
     });
   });
 });
