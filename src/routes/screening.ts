@@ -33,6 +33,8 @@ import {
   refreshWatchlists,
   loadFallbackWatchlist,
   getSummary as getWatchlistSummary,
+  getActiveWatchlist,
+  setActiveWatchlist,
   type ListRegistry,
 } from "../services/watchlist-updater.js";
 
@@ -100,8 +102,7 @@ app.get("/health", (c) => {
  * Get watchlist summary.
  */
 app.get("/watchlist", (c) => {
-  const { WATCHLIST } = c.env || {};
-  const watchlist = WATCHLIST || {};
+  const watchlist = c.env?.WATCHLIST ?? getActiveWatchlist();
   const summary = getWatchlistSummary();
 
   // Performance optimization: Single pass over list keys avoids allocating intermediate [key, value]
@@ -124,8 +125,7 @@ app.get("/watchlist", (c) => {
  * Refresh watchlists (manual trigger).
  */
 app.post("/watchlist/refresh", async (c) => {
-  const { WATCHLIST } = c.env || {};
-  const watchlist = WATCHLIST || {};
+  const watchlist = c.env?.WATCHLIST ?? getActiveWatchlist();
   const body = (await c.req.json().catch(() => ({}))) || {};
   const force = body.force === true;
 
@@ -133,6 +133,8 @@ app.post("/watchlist/refresh", async (c) => {
   if (!updated) {
     return c.json({ error: "Watchlist refresh failed. Check audit log." }, 500);
   }
+
+  setActiveWatchlist(updated);
 
   // Update the binding if env exists
   if (c.env) {
@@ -167,7 +169,7 @@ app.post("/watchlist/refresh", async (c) => {
  */
 app.post("/screen", async (c) => {
   const { WATCHLIST, SCREENING_CONFIG } = c.env || {};
-  const watchlist = WATCHLIST || {};
+  const watchlist = WATCHLIST ?? getActiveWatchlist();
   const body = (await c.req.json().catch(() => ({}))) || {};
 
   const address = body.address;
@@ -260,7 +262,7 @@ app.post("/screen", async (c) => {
  */
 app.post("/screen/bulk", async (c) => {
   const { WATCHLIST, SCREENING_CONFIG } = c.env || {};
-  const watchlist = WATCHLIST || {};
+  const watchlist = WATCHLIST ?? getActiveWatchlist();
   const body = (await c.req.json().catch(() => ({}))) || {};
 
   const targets = body.targets as {

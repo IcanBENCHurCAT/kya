@@ -152,52 +152,203 @@ export function buildDefaultData(): SanctionedEntry[] {
 // empty array objects (`[]`) during sanctions list parsing operations across 20,000+ entries.
 const EMPTY_ARRAY: string[] = Object.freeze([]) as unknown as string[];
 
-function cleanCsvField(val: string | undefined): string {
+export interface RemarksMetadata {
+  nationalIds: string[];
+  birthdates: string[];
+  nationalities: string[];
+  aliases: string[];
+}
+
+function cleanTreasuryField(val: string | undefined): string {
   if (!val) return '';
   const trimmed = val.trim();
-  const len = trimmed.length;
-  if (len >= 2 && trimmed.charCodeAt(0) === 34 && trimmed.charCodeAt(len - 1) === 34) {
-    return trimmed.slice(1, -1).trim();
+  return trimmed === '-0-' ? '' : trimmed;
+}
+
+/**
+ * RFC-4180 compliant CSV line parser.
+ * Handles quoted fields containing commas and escaped double quotes (`""`).
+ */
+export function parseCsvLine(line: string): string[] {
+  const fields: string[] = [];
+  const cleaned = line.endsWith('\r') ? line.slice(0, -1) : line;
+  const len = cleaned.length;
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < len; i++) {
+    const ch = cleaned[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (i + 1 < len && cleaned[i + 1] === '"') {
+          current += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      fields.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
   }
-  return trimmed;
+  fields.push(current.trim());
+  return fields;
+}
+
+/**
+ * Extract structured identifiers and metadata from OFAC SDN `Remarks` column.
+ * Extracts `Digital Currency Address - <CHAIN> <ADDRESS>` (both raw `<ADDRESS>` and `<CHAIN>:<ADDRESS>`),
+ * `DOB`, `nationality`/`citizen`, and `a.k.a. '...'`.
+ */
+export function extractRemarksMetadata(remarks: string): RemarksMetadata {
+  if (!remarks || typeof remarks !== 'string' || remarks.trim() === '-0-') {
+    return { nationalIds: [], birthdates: [], nationalities: [], aliases: [] };
+  }
+
+  const nationalIdSet = new Set<string>();
+  const birthdateSet = new Set<string>();
+  const nationalitySet = new Set<string>();
+  const aliasSet = new Set<string>();
+
+  const cryptoRegex = /Digital Currency Address\s*-\s*([A-Za-z0-9_-]+)\s+([^\s;]+)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = cryptoRegex.exec(remarks)) !== null) {
+    const chain = match[1].trim().toUpperCase();
+    const addr = match[2].trim();
+    if (addr && addr !== '-0-') {
+      nationalIdSet.add(addr);
+      if (chain) {
+        nationalIdSet.add(`${chain}:${addr}`);
+      }
+    }
+  }
+
+  const dobRegex = /\bDOB\s+([^;]+)/gi;
+  while ((match = dobRegex.exec(remarks)) !== null) {
+    const dob = match[1].trim();
+    if (dob && dob !== '-0-') {
+      birthdateSet.add(dob);
+    }
+  }
+
+  const natRegex = /\b(?:nationality|citizen)\s+([^;]+)/gi;
+  while ((match = natRegex.exec(remarks)) !== null) {
+    const nat = match[1].trim();
+    if (nat && nat !== '-0-') {
+      nationalitySet.add(nat);
+    }
+  }
+
+  const akaRegex = /\ba\.k\.a\.\s*(?:'([^']+)'|"([^"]+)"|([^;]+))/gi;
+  while ((match = akaRegex.exec(remarks)) !== null) {
+    const alias = (match[1] || match[2] || match[3] || '').trim();
+    if (alias && alias !== '-0-') {
+      aliasSet.add(alias);
+    }
+  }
+
+  return {
+    nationalIds: Array.from(nationalIdSet),
+    birthdates: Array.from(birthdateSet),
+    nationalities: Array.from(nationalitySet),
+    aliases: Array.from(aliasSet),
+  };
+}
+
+function mapTreasuryEntityType(rawType: string): SanctionedEntry['type'] {
+  const lower = rawType.toLowerCase();
+  if (lower === 'individual') return 'individual';
+  if (lower === 'vessel') return 'vessel';
+  if (lower === 'aircraft') return 'aircraft';
+  // Official Treasury sdn.csv uses `-0-` in SDN_Type for entities
+  return 'entity';
 }
 
 /**
  * Parse OFAC SDN CSV data into SanctionedEntry array.
- * Expected CSV format (simplified — real OFAC CSV is more complex):
- *   Record Type,Last Name,First Name,Type,Address,City,State,Country,SSN,DOB
- *
- * This parser handles the OFAC SDN CSV format.
- *
- * Performance optimization:
- * 1. Eliminates `.filter(l => l.trim())` pre-pass array allocations on the split lines.
- * 2. Replaces regex `replace(/^"|"$/g, '')` and `.map()` with fast `cleanCsvField` quote-stripping helper.
- * 3. Eliminates temporary `[lastName, firstName].filter(...).join()` and `[country].filter(...)` array allocations.
- * 4. Reuses static `EMPTY_ARRAY` for empty aliases, nationalIds, birthdates, addresses, and nationalities.
- * 5. Lowercases `entityType` once per line.
- * Yields ~2.2x faster parsing (~55% execution time reduction) and eliminates hundreds of thousands of GC allocations.
+ * Auto-detects official US Treasury headerless 12-column `sdn.csv` format
+ * (`ent_num`, `SDN_Name`, `SDN_Type`, `Program`, ..., `Remarks`), while preserving
+ * fallback support for legacy headered CSV feeds.
  */
 export function parseOFACCSV(csvText: string): SanctionedEntry[] {
   if (!csvText || typeof csvText !== 'string') return [];
   const lines = csvText.split('\n');
-  if (lines.length < 2) return [];
 
-  // OFAC CSV header: Record Type,Last Name,First Name,Type,Address,City,State,Country,SSN/DOB/other IDs...
+  let firstDataCols: string[] | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i].trim();
+    if (!rawLine || rawLine === '\x1a' || rawLine.startsWith('!') || rawLine.startsWith('#')) {
+      continue;
+    }
+    firstDataCols = parseCsvLine(rawLine);
+    break;
+  }
+
+  if (!firstDataCols) return [];
+
+  const isTreasuryFormat = firstDataCols.length >= 12 && /^\d+$/.test(firstDataCols[0]);
   const entries: SanctionedEntry[] = [];
   const today = new Date().toISOString().split('T')[0];
+
+  if (isTreasuryFormat) {
+    for (let i = 0; i < lines.length; i++) {
+      const rawLine = lines[i].trim();
+      if (!rawLine || rawLine === '\x1a' || rawLine.startsWith('!') || rawLine.startsWith('#')) {
+        continue;
+      }
+
+      const parts = parseCsvLine(rawLine);
+      if (parts.length < 12 || !/^\d+$/.test(parts[0])) continue;
+
+      const id = parts[0];
+      const name = cleanTreasuryField(parts[1]);
+      if (!name) continue;
+
+      const entryType = mapTreasuryEntityType(cleanTreasuryField(parts[2]));
+      const program = cleanTreasuryField(parts[3]) || 'SDN';
+      const remarks = cleanTreasuryField(parts[11]);
+      const meta = remarks ? extractRemarksMetadata(remarks) : null;
+
+      entries.push({
+        id,
+        name,
+        type: entryType,
+        source: 'OFAC-SDN',
+        program,
+        addresses: EMPTY_ARRAY,
+        aliases: meta && meta.aliases.length > 0 ? meta.aliases : EMPTY_ARRAY,
+        nationalities: meta && meta.nationalities.length > 0 ? meta.nationalities : EMPTY_ARRAY,
+        nationalIds: meta && meta.nationalIds.length > 0 ? meta.nationalIds : EMPTY_ARRAY,
+        birthdates: meta && meta.birthdates.length > 0 ? meta.birthdates : EMPTY_ARRAY,
+        lastUpdated: today,
+      });
+    }
+    return entries;
+  }
+
+  // Legacy headered CSV format fallback:
+  // Record Type,Last Name,First Name,Type,Address,City,State,Country,SSN/DOB/other IDs...
+  if (lines.length < 2) return [];
 
   for (let i = 1; i < lines.length; i++) {
     const rawLine = lines[i].trim();
     if (!rawLine || rawLine.startsWith('!') || rawLine.startsWith('#')) continue;
 
-    const parts = rawLine.split(',');
+    const parts = parseCsvLine(rawLine);
     if (parts.length < 5) continue;
 
-    const lastName = cleanCsvField(parts[1]);
-    const firstName = cleanCsvField(parts[2]);
+    const lastName = parts[1] || '';
+    const firstName = parts[2] || '';
     const name = lastName ? (firstName ? `${lastName}, ${firstName}` : lastName) : firstName;
 
-    const entityType = cleanCsvField(parts[3]) || 'Individual';
+    const entityType = parts[3] || 'Individual';
     const entityTypeLower = entityType.toLowerCase();
 
     let entryType: SanctionedEntry['type'] = 'individual';
@@ -209,12 +360,12 @@ export function parseOFACCSV(csvText: string): SanctionedEntry[] {
       entryType = 'aircraft';
     }
 
-    const country = cleanCsvField(parts[7]);
+    const country = parts[7] || '';
     const addresses = country ? [country] : EMPTY_ARRAY;
     const nationalities = country ? [country] : EMPTY_ARRAY;
 
     entries.push({
-      id: cleanCsvField(parts[0]) || `unknown-${i}`,
+      id: parts[0] || `unknown-${i}`,
       name,
       type: entryType,
       source: 'OFAC-SDN',
@@ -232,8 +383,300 @@ export function parseOFACCSV(csvText: string): SanctionedEntry[] {
 }
 
 /**
- * Download OFAC SDN list from official source.
- * Returns parsed SanctionedEntry array, or empty array on failure.
+ * Parse official Treasury OFAC `alt.csv` (alternate names/aliases) into a map keyed by `ent_num`.
+ * Format: ent_num, alt_num, alt_type, alt_name, alt_remarks
+ */
+export function parseOFACAltCSV(csvText: string): Map<string, string[]> {
+  const altMap = new Map<string, string[]>();
+  if (!csvText || typeof csvText !== 'string') return altMap;
+
+  const lines = csvText.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i].trim();
+    if (!rawLine || rawLine === '\x1a' || rawLine.startsWith('!') || rawLine.startsWith('#')) {
+      continue;
+    }
+
+    const cols = parseCsvLine(rawLine);
+    if (cols.length < 4 || !/^\d+$/.test(cols[0]) || !/^\d+$/.test(cols[1])) {
+      continue;
+    }
+
+    const entNum = cols[0];
+    const altName = cleanTreasuryField(cols[3]);
+    if (!altName) continue;
+
+    let list = altMap.get(entNum);
+    if (!list) {
+      list = [];
+      altMap.set(entNum, list);
+    }
+    if (!list.includes(altName)) {
+      list.push(altName);
+    }
+  }
+
+  return altMap;
+}
+
+/**
+ * Parse official Treasury OFAC `add.csv` (addresses) into a map keyed by `ent_num`.
+ * Format: ent_num, add_num, Address, City/State/Province/Postal Code, Country, Add_remarks
+ */
+export function parseOFACAddCSV(csvText: string): Map<string, string[]> {
+  const addMap = new Map<string, string[]>();
+  if (!csvText || typeof csvText !== 'string') return addMap;
+
+  const lines = csvText.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i].trim();
+    if (!rawLine || rawLine === '\x1a' || rawLine.startsWith('!') || rawLine.startsWith('#')) {
+      continue;
+    }
+
+    const cols = parseCsvLine(rawLine);
+    if (cols.length < 5 || !/^\d+$/.test(cols[0]) || !/^\d+$/.test(cols[1])) {
+      continue;
+    }
+
+    const entNum = cols[0];
+    const street = cleanTreasuryField(cols[2]);
+    const cityState = cleanTreasuryField(cols[3]);
+    const country = cleanTreasuryField(cols[4]);
+    const formatted = [street, cityState, country].filter(Boolean).join(', ');
+    if (!formatted) continue;
+
+    let list = addMap.get(entNum);
+    if (!list) {
+      list = [];
+      addMap.set(entNum, list);
+    }
+    if (!list.includes(formatted)) {
+      list.push(formatted);
+    }
+  }
+
+  return addMap;
+}
+
+/**
+ * Merge supplemental OFAC `alt.csv` aliases and `add.csv` addresses into SDN entries.
+ */
+export function mergeOFACSupplemental(
+  entries: SanctionedEntry[],
+  altMap: Map<string, string[]>,
+  addMap: Map<string, string[]>,
+): SanctionedEntry[] {
+  if (!Array.isArray(entries)) return [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const extraAliases = altMap.get(entry.id);
+    if (extraAliases && extraAliases.length > 0) {
+      entry.aliases = Array.from(new Set([...entry.aliases, ...extraAliases]));
+      entry.aliasesLower = undefined;
+    }
+
+    const extraAddresses = addMap.get(entry.id);
+    if (extraAddresses && extraAddresses.length > 0) {
+      entry.addresses = Array.from(new Set([...entry.addresses, ...extraAddresses]));
+      entry.addressesLower = undefined;
+    }
+  }
+
+  return entries;
+}
+
+/**
+ * Parse curated JSON or plain-text crypto wallet sanctions datasets into SanctionedEntry items.
+ * Supports:
+ * - JSON string or parsed JSON array / `{ entries | addresses | items | sanctions | SDNList }`
+ * - Newline-delimited text (`<ADDRESS>`, `<CHAIN>:<ADDRESS>`, or `<CHAIN>,<ADDRESS>[,<NAME>[,<PROGRAM>]]`)
+ */
+export function parseCryptoSanctionsDataset(raw: unknown): SanctionedEntry[] {
+  if (raw === null || raw === undefined) return [];
+
+  const today = new Date().toISOString().split('T')[0];
+
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        return parseCryptoSanctionsDataset(JSON.parse(trimmed));
+      } catch {
+        return [];
+      }
+    }
+
+    const entries: SanctionedEntry[] = [];
+    const lines = trimmed.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line || line.startsWith('#') || line.startsWith('!') || line.startsWith('//')) {
+        continue;
+      }
+
+      let chain = '';
+      let address = '';
+      let name = '';
+      let program = 'CRYPTO-SANCTIONS';
+
+      if (line.includes(',')) {
+        const cols = parseCsvLine(line);
+        if (cols.length >= 2) {
+          chain = cols[0].toUpperCase();
+          address = cols[1];
+          name = cols[2] || '';
+          program = cols[3] || program;
+        }
+      } else if (line.includes(':')) {
+        const colonIdx = line.indexOf(':');
+        chain = line.slice(0, colonIdx).trim().toUpperCase();
+        address = line.slice(colonIdx + 1).trim();
+      } else {
+        address = line;
+      }
+
+      if (!address) continue;
+      const nationalIds = chain ? [address, `${chain}:${address}`] : [address];
+      entries.push({
+        id: chain ? `crypto-${chain}-${address}` : `crypto-${address}`,
+        name: name || (chain ? `${chain}:${address}` : address),
+        type: 'other',
+        source: 'CRYPTO-SANCTIONS',
+        program,
+        addresses: EMPTY_ARRAY,
+        aliases: EMPTY_ARRAY,
+        nationalities: EMPTY_ARRAY,
+        nationalIds,
+        birthdates: EMPTY_ARRAY,
+        lastUpdated: today,
+      });
+    }
+    return entries;
+  }
+
+  let items: unknown[] | null = null;
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if (Array.isArray(obj.entries)) items = obj.entries;
+    else if (Array.isArray(obj.addresses)) items = obj.addresses;
+    else if (Array.isArray(obj.items)) items = obj.items;
+    else if (Array.isArray(obj.sanctions)) items = obj.sanctions;
+    else if (Array.isArray(obj.SDNList)) items = obj.SDNList;
+    else if (typeof obj.address === 'string' || typeof obj.wallet === 'string') items = [obj];
+  }
+
+  if (!items) return [];
+
+  const entries: SanctionedEntry[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (typeof item === 'string') {
+      entries.push(...parseCryptoSanctionsDataset(item));
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const rawAddr = typeof rec.address === 'string'
+      ? rec.address.trim()
+      : typeof rec.wallet === 'string'
+        ? rec.wallet.trim()
+        : '';
+    const rawAddrs = Array.isArray(rec.addresses)
+      ? rec.addresses.filter((a): a is string => typeof a === 'string' && a.trim().length > 0).map((a) => a.trim())
+      : [];
+    const allAddrs = rawAddr ? [rawAddr, ...rawAddrs] : rawAddrs;
+    if (allAddrs.length === 0) continue;
+
+    const chain = typeof rec.chain === 'string'
+      ? rec.chain.trim().toUpperCase()
+      : typeof rec.network === 'string'
+        ? rec.network.trim().toUpperCase()
+        : typeof rec.currency === 'string'
+          ? rec.currency.trim().toUpperCase()
+          : '';
+
+    const natIdSet = new Set<string>();
+    for (const addr of allAddrs) {
+      natIdSet.add(addr);
+      if (chain && !addr.includes(':')) {
+        natIdSet.add(`${chain}:${addr}`);
+      }
+    }
+
+    const primaryAddr = allAddrs[0];
+    const id = typeof rec.id === 'string' && rec.id.trim()
+      ? rec.id.trim()
+      : typeof rec.uid === 'string' && rec.uid.trim()
+        ? rec.uid.trim()
+        : chain
+          ? `crypto-${chain}-${primaryAddr}`
+          : `crypto-${primaryAddr}`;
+
+    const name = typeof rec.name === 'string' && rec.name.trim()
+      ? rec.name.trim()
+      : typeof rec.label === 'string' && rec.label.trim()
+        ? rec.label.trim()
+        : chain
+          ? `${chain}:${primaryAddr}`
+          : primaryAddr;
+
+    const program = typeof rec.program === 'string' && rec.program.trim()
+      ? rec.program.trim()
+      : 'CRYPTO-SANCTIONS';
+    const source = typeof rec.source === 'string' && rec.source.trim()
+      ? rec.source.trim()
+      : 'CRYPTO-SANCTIONS';
+    const aliases = Array.isArray(rec.aliases)
+      ? rec.aliases.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+      : EMPTY_ARRAY;
+
+    entries.push({
+      id,
+      name,
+      type: 'other',
+      source,
+      program,
+      addresses: EMPTY_ARRAY,
+      aliases: aliases.length > 0 ? aliases : EMPTY_ARRAY,
+      nationalities: EMPTY_ARRAY,
+      nationalIds: Array.from(natIdSet),
+      birthdates: EMPTY_ARRAY,
+      lastUpdated: today,
+    });
+  }
+
+  return entries;
+}
+
+async function fetchCryptoSanctionsSupplement(): Promise<SanctionedEntry[]> {
+  const cryptoUrl = process.env.KYA_CRYPTO_SANCTIONS_URL?.trim();
+  if (!cryptoUrl) return [];
+
+  try {
+    console.log(`[OFAC] Downloading crypto sanctions dataset from ${cryptoUrl}...`);
+    const response = await fetch(cryptoUrl, {
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok) {
+      console.warn(`[OFAC] Crypto sanctions fetch failed: ${response.status} ${response.statusText}`);
+      return [];
+    }
+    const text = await response.text();
+    return parseCryptoSanctionsDataset(text);
+  } catch (err) {
+    console.warn('[OFAC] Crypto sanctions download error:', err);
+    return [];
+  }
+}
+
+/**
+ * Download OFAC SDN list from official source (plus best-effort alt.csv/add.csv and optional crypto sanctions feed).
+ * Returns parsed SanctionedEntry array, or embedded reference data on failure.
  */
 export async function downloadOFACSDN(): Promise<SanctionedEntry[]> {
   const urls = [
@@ -255,12 +698,41 @@ export async function downloadOFACSDN(): Promise<SanctionedEntry[]> {
 
       if (url.endsWith('.json')) {
         const data = await response.json();
-        // Parse JSON format (v2 API)
-        return parseOFACJSON(data);
+        const entries = parseOFACJSON(data);
+        const cryptoEntries = await fetchCryptoSanctionsSupplement();
+        return cryptoEntries.length > 0 ? [...entries, ...cryptoEntries] : entries;
       } else {
-        // Parse CSV format
         const csvText = await response.text();
-        return parseOFACCSV(csvText);
+        const entries = parseOFACCSV(csvText);
+
+        // Best-effort fetch of official supplemental alt.csv and add.csv
+        let altMap = new Map<string, string[]>();
+        let addMap = new Map<string, string[]>();
+        try {
+          const [altRes, addRes] = await Promise.all([
+            fetch('https://www.treasury.gov/ofac/downloads/alt.csv', {
+              signal: AbortSignal.timeout(15000),
+            }).catch(() => null),
+            fetch('https://www.treasury.gov/ofac/downloads/add.csv', {
+              signal: AbortSignal.timeout(15000),
+            }).catch(() => null),
+          ]);
+          if (altRes && altRes.ok) {
+            altMap = parseOFACAltCSV(await altRes.text());
+          }
+          if (addRes && addRes.ok) {
+            addMap = parseOFACAddCSV(await addRes.text());
+          }
+        } catch {
+          // Supplemental files are best-effort
+        }
+
+        if (altMap.size > 0 || addMap.size > 0) {
+          mergeOFACSupplemental(entries, altMap, addMap);
+        }
+
+        const cryptoEntries = await fetchCryptoSanctionsSupplement();
+        return cryptoEntries.length > 0 ? [...entries, ...cryptoEntries] : entries;
       }
     } catch (err) {
       console.warn(`[OFAC] Download error from ${url}:`, err);

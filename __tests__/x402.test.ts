@@ -30,17 +30,31 @@ describe("x402 Payment Gate Middleware", () => {
 
   describe("Exempt Path Filtering", () => {
     it("should bypass payment challenge for /health", async () => {
-      const res = await app.request("/health");
-      expect(res.status).toBe(200);
-      const json = await res.json();
-      expect(json.status).toBe("healthy");
+      const { setActiveWatchlist, resetActiveWatchlist } = await import("../src/services/watchlist-updater.js");
+      const { buildDefaultData } = await import("../src/services/ofac.js");
+      setActiveWatchlist({ "OFAC-SDN": buildDefaultData() }, new Date().toISOString());
+      try {
+        const res = await app.request("/health");
+        expect(res.status).toBe(200);
+        const json = await res.json();
+        expect(json.status).toBe("healthy");
+      } finally {
+        resetActiveWatchlist();
+      }
     });
 
     it("should bypass payment challenge for /api/v1/health", async () => {
-      const res = await app.request("/api/v1/health");
-      expect(res.status).toBe(200);
-      const json = await res.json();
-      expect(json.status).toBe("healthy");
+      const { setActiveWatchlist, resetActiveWatchlist } = await import("../src/services/watchlist-updater.js");
+      const { buildDefaultData } = await import("../src/services/ofac.js");
+      setActiveWatchlist({ "OFAC-SDN": buildDefaultData() }, new Date().toISOString());
+      try {
+        const res = await app.request("/api/v1/health");
+        expect(res.status).toBe(200);
+        const json = await res.json();
+        expect(json.status).toBe("healthy");
+      } finally {
+        resetActiveWatchlist();
+      }
     });
   });
 

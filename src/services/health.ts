@@ -12,6 +12,8 @@ export interface HealthCheckResult {
     watchlist: {
       ok: boolean;
       loaded: boolean;
+      stale?: boolean;
+      ageHours?: number;
       lastUpdate?: string;
       totalEntries: number;
     };
@@ -21,6 +23,25 @@ export interface HealthCheckResult {
       detail?: string;
     };
   };
+}
+
+const DEFAULT_MAX_WATCHLIST_AGE_HOURS = 48;
+
+function getMaxWatchlistAgeHours(): number {
+  const raw = Number(process.env.WATCHLIST_MAX_AGE_HOURS || DEFAULT_MAX_WATCHLIST_AGE_HOURS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_MAX_WATCHLIST_AGE_HOURS;
+}
+
+function computeWatchlistAgeHours(lastUpdate: string | undefined): number | undefined {
+  if (!lastUpdate || lastUpdate === 'N/A') return undefined;
+  const trimmed = lastUpdate.trim();
+  if (!trimmed) return undefined;
+  const parsedMs = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+    ? Date.parse(`${trimmed}T23:59:59.999Z`)
+    : Date.parse(trimmed);
+  if (Number.isNaN(parsedMs)) return undefined;
+  const ageMs = Math.max(0, Date.now() - parsedMs);
+  return Math.round((ageMs / (1000 * 60 * 60)) * 100) / 100;
 }
 
 /**
@@ -107,15 +128,20 @@ export async function checkHealth(): Promise<HealthCheckResult> {
         }
 
         const isLoaded = entries > 0;
+        const ageHours = isLoaded ? computeWatchlistAgeHours(lastUpdate) : undefined;
+        const maxAgeHours = getMaxWatchlistAgeHours();
+        const isStale = isLoaded ? (ageHours === undefined || ageHours > maxAgeHours) : false;
 
         return {
-          ok: isLoaded,
+          ok: isLoaded && !isStale,
           loaded: isLoaded,
-          lastUpdate: lastUpdate || undefined,
+          stale: isStale,
+          ...(ageHours !== undefined ? { ageHours } : {}),
+          lastUpdate: lastUpdate && lastUpdate !== 'N/A' ? lastUpdate : undefined,
           totalEntries: entries,
         };
       } catch (err: any) {
-        return { ok: false, loaded: false, totalEntries: 0 };
+        return { ok: false, loaded: false, stale: false, totalEntries: 0 };
       }
     })(),
 

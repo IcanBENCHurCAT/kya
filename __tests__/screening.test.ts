@@ -1672,10 +1672,16 @@ describe("Integration: Main App Screening Route Mounting & x402 Gate", () => {
 
   it("should keep main app /api/v1/health handler taking precedence and exempt from x402", async () => {
     const { app } = await import("../src/app.js");
-    const res = await app.request("/api/v1/health");
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.status).toBe("healthy");
+    const { setActiveWatchlist, resetActiveWatchlist } = await import("../src/services/watchlist-updater.js");
+    setActiveWatchlist({ "OFAC-SDN": buildDefaultData() }, new Date().toISOString());
+    try {
+      const res = await app.request("/api/v1/health");
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.status).toBe("healthy");
+    } finally {
+      resetActiveWatchlist();
+    }
   });
 
   it("should return 404 for double-prefixed /api/v1/api/v1/* screening routes", async () => {
