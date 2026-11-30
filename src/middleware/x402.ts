@@ -1,5 +1,6 @@
 import type { MiddlewareHandler } from "hono";
 import { AlgorandClient } from "../algorand/client.js";
+import { hasValidServiceApiKey } from "./admin-auth.js";
 
 export interface X402Options {
   priceMicroAlgo?: number;
@@ -9,6 +10,7 @@ export interface X402Options {
   tag?: string;
   algorandClient?: AlgorandClient;
   skipOnChainVerification?: boolean;
+  apiKey?: string;
 }
 
 export interface PaymentVerificationResult {
@@ -134,6 +136,14 @@ export function x402PaymentGate(options: X402Options = {}): MiddlewareHandler {
       return await next();
     }
     const path = c.req.path;
+
+    // Trusted service-to-service API key bypass (e.g. algo-bounty gateway -> kya-service)
+    const authHeader = c.req.header("Authorization") || c.req.header("authorization");
+    const configuredApiKey = options.apiKey ?? process.env.KYA_API_KEY;
+    if (hasValidServiceApiKey(authHeader, configuredApiKey)) {
+      c.header("X-Auth-Mode", "service-api-key");
+      return await next();
+    }
 
     const paymentTxId = c.req.header("X-Payment") || c.req.header("x-payment");
 

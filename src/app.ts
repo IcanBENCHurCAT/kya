@@ -409,6 +409,16 @@ app.use(
   }),
 );
 
+// Restrict admin/write endpoints to trusted admin/service Bearer auth
+const { requireAdminAuth } = await import("./middleware/admin-auth.js");
+const adminAuth = requireAdminAuth();
+app.post("/api/v1/karma/event", adminAuth);
+app.post("/api/v1/event", adminAuth);
+app.post("/api/v1/register", adminAuth);
+app.post("/api/v1/watchlist/refresh", adminAuth);
+app.get("/api/v1/audit", adminAuth);
+app.get("/api/v1/audit/summary", adminAuth);
+
 // ─── Initialize Verification Service ───────────────────────────────
 console.log("🔐 Initializing KYA verification service...");
 

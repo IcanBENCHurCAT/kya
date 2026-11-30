@@ -1,11 +1,21 @@
 import { Hono } from 'hono';
 import { isValidAddress } from 'algosdk';
-import { ZKPVerifierService, defaultZKPVerifierService, ZKProofPayload } from '../services/zkp.js';
+import { ZKPVerifierService, defaultZKPVerifierService, ZKProofPayload, isZKPEnabled } from '../services/zkp.js';
 
 export function createZKProofRoutes(zkpService: ZKPVerifierService = defaultZKPVerifierService) {
   const zkApp = new Hono();
 
   const handleVerifyZKProof = async (c: any) => {
+    if (!isZKPEnabled()) {
+      return c.json(
+        {
+          success: false,
+          error: 'ZK proof verification is not enabled in this environment',
+        },
+        501
+      );
+    }
+
     const body = ((await c.req.json().catch(() => ({}))) || {}) as ZKProofPayload;
 
     if (!body || !body.agentAddress || typeof body.agentAddress !== 'string' || body.agentAddress.length > 255) {

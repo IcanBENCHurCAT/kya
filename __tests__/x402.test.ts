@@ -411,4 +411,83 @@ describe("x402 Payment Gate Middleware", () => {
       expect(receipts.some((r) => r.txid === "tx_overflow_entry")).toBe(true);
     });
   });
+
+  describe("Service-to-Service API Key Bypass (#316)", () => {
+    it("should bypass x402 and set X-Auth-Mode: service-api-key when Authorization Bearer matches KYA_API_KEY", async () => {
+      const prevApiKey = process.env.KYA_API_KEY;
+      process.env.KYA_API_KEY = "super-secret-service-key";
+      try {
+        const validAddress =
+          "KBWP7FHVYOKPNQOH7X3MLL6BHRK33WUNPHP3ZLY4JWPEGNXLNB3SNPBY6E";
+        const res = await app.request(`/api/v1/karma/${validAddress}`, {
+          headers: {
+            Authorization: "Bearer super-secret-service-key",
+          },
+        });
+
+        expect(res.status).toBe(200);
+        expect(res.headers.get("X-Auth-Mode")).toBe("service-api-key");
+        expect(res.headers.get("X-Payment-Receipt")).toBeNull();
+      } finally {
+        if (prevApiKey === undefined) {
+          delete process.env.KYA_API_KEY;
+        } else {
+          process.env.KYA_API_KEY = prevApiKey;
+        }
+      }
+    });
+
+    it("should preserve HTTP 402 for invalid Bearer token or when KYA_API_KEY is unset", async () => {
+      const prevApiKey = process.env.KYA_API_KEY;
+      process.env.KYA_API_KEY = "expected-service-key";
+      try {
+        const validAddress =
+          "KBWP7FHVYOKPNQOH7X3MLL6BHRK33WUNPHP3ZLY4JWPEGNXLNB3SNPBY6E";
+
+        const wrongTokenRes = await app.request(`/api/v1/karma/${validAddress}`, {
+          headers: {
+            Authorization: "Bearer wrong-key",
+          },
+        });
+        expect(wrongTokenRes.status).toBe(402);
+
+        delete process.env.KYA_API_KEY;
+        const unsetKeyRes = await app.request(`/api/v1/karma/${validAddress}`, {
+          headers: {
+            Authorization: "Bearer expected-service-key",
+          },
+        });
+        expect(unsetKeyRes.status).toBe(402);
+      } finally {
+        if (prevApiKey === undefined) {
+          delete process.env.KYA_API_KEY;
+        } else {
+          process.env.KYA_API_KEY = prevApiKey;
+        }
+      }
+    });
+
+    it("should support explicit options.apiKey override in x402PaymentGate", async () => {
+      const testApp = new Hono();
+      testApp.use(
+        "/api/*",
+        x402PaymentGate({
+          apiKey: "explicit-option-key",
+          skipOnChainVerification: true,
+        }),
+      );
+      testApp.get("/api/ping", (c) => c.json({ ok: true }));
+
+      const okRes = await testApp.request("/api/ping", {
+        headers: { Authorization: "Bearer explicit-option-key" },
+      });
+      expect(okRes.status).toBe(200);
+      expect(okRes.headers.get("X-Auth-Mode")).toBe("service-api-key");
+
+      const deniedRes = await testApp.request("/api/ping", {
+        headers: { Authorization: "Bearer wrong" },
+      });
+      expect(deniedRes.status).toBe(402);
+    });
+  });
 });
