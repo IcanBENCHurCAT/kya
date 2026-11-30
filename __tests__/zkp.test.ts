@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { ZKPVerifierService } from '../src/services/zkp.js';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { ZKPVerifierService, isZKPEnabled } from '../src/services/zkp.js';
 import { KarmaService } from '../src/services/karma.js';
 import { app } from '../src/app.js';
 import { resetX402Receipts } from '../src/middleware/x402.js';
@@ -7,12 +7,28 @@ import { resetX402Receipts } from '../src/middleware/x402.js';
 describe('Groth16 ZK-KYC Proof Verifier & REST Routes', () => {
   let karmaService: KarmaService;
   let zkpService: ZKPVerifierService;
+  const origEnableStubZkp = process.env.KYA_ENABLE_STUB_ZKP;
+  const origNodeEnv = process.env.NODE_ENV;
 
   beforeEach(() => {
     karmaService = new KarmaService();
     karmaService.clearInMemory();
     zkpService = new ZKPVerifierService(karmaService);
     resetX402Receipts();
+    process.env.KYA_ENABLE_STUB_ZKP = 'true';
+  });
+
+  afterEach(() => {
+    if (origEnableStubZkp === undefined) {
+      delete process.env.KYA_ENABLE_STUB_ZKP;
+    } else {
+      process.env.KYA_ENABLE_STUB_ZKP = origEnableStubZkp;
+    }
+    if (origNodeEnv === undefined) {
+      delete process.env.NODE_ENV;
+    } else {
+      process.env.NODE_ENV = origNodeEnv;
+    }
   });
 
   const validProofPayload = {
@@ -285,6 +301,82 @@ describe('Groth16 ZK-KYC Proof Verifier & REST Routes', () => {
       const json = await res.json();
       expect(json.success).toBe(false);
       expect(json.error).toBe('agentAddress is required');
+    });
+  });
+
+  describe('Phase 1 Fail-Closed ZKP Gate (#316)', () => {
+    it('should report isZKPEnabled false by default and in production even if KYA_ENABLE_STUB_ZKP=true', () => {
+      expect(isZKPEnabled({ NODE_ENV: 'test' } as NodeJS.ProcessEnv)).toBe(false);
+      expect(isZKPEnabled({ NODE_ENV: 'development', KYA_ENABLE_STUB_ZKP: 'false' } as NodeJS.ProcessEnv)).toBe(false);
+      expect(isZKPEnabled({ NODE_ENV: 'test', KYA_ENABLE_STUB_ZKP: 'true' } as NodeJS.ProcessEnv)).toBe(true);
+      expect(isZKPEnabled({ NODE_ENV: 'production', KYA_ENABLE_STUB_ZKP: 'true' } as NodeJS.ProcessEnv)).toBe(false);
+    });
+
+    it('should fail closed in ZKPVerifierService.verifyProof without crediting karma when stub ZKP is disabled', async () => {
+      delete process.env.KYA_ENABLE_STUB_ZKP;
+      const result = await zkpService.verifyProof(validProofPayload);
+
+      expect(result.valid).toBe(false);
+      expect(result.verificationLevel).toBe('UNVERIFIED');
+      expect(result.error).toContain('disabled');
+
+      const profile = await karmaService.getProfile(validProofPayload.agentAddress);
+      expect(profile.score).toBe(100);
+      expect(profile.totalEvents).toBe(0);
+    });
+
+    it('should fail closed in ZKPVerifierService.verifyProof in production even when KYA_ENABLE_STUB_ZKP=true', async () => {
+      process.env.NODE_ENV = 'production';
+      process.env.KYA_ENABLE_STUB_ZKP = 'true';
+
+      const result = await zkpService.verifyProof(validProofPayload);
+      expect(result.valid).toBe(false);
+      expect(result.verificationLevel).toBe('UNVERIFIED');
+
+      const profile = await karmaService.getProfile(validProofPayload.agentAddress);
+      expect(profile.score).toBe(100);
+      expect(profile.totalEvents).toBe(0);
+    });
+
+    it('should return HTTP 501 on POST /api/v1/verify/zk-proof when ZKP is disabled', async () => {
+      delete process.env.KYA_ENABLE_STUB_ZKP;
+      const validAddress = 'KBWP7FHVYOKPNQOH7X3MLL6BHRK33WUNPHP3ZLY4JWPEGNXLNB3SNPBY6E';
+
+      const res = await app.request('/api/v1/verify/zk-proof', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Payment': 'tx_zk_disabled_501',
+        },
+        body: JSON.stringify({
+          ...validProofPayload,
+          agentAddress: validAddress,
+        }),
+      });
+
+      expect(res.status).toBe(501);
+      const json = await res.json();
+      expect(json.success).toBe(false);
+    });
+
+    it('should return HTTP 501 on POST /api/v1/verify/zk-proof in production even if KYA_ENABLE_STUB_ZKP=true', async () => {
+      process.env.NODE_ENV = 'production';
+      process.env.KYA_ENABLE_STUB_ZKP = 'true';
+      const validAddress = 'KBWP7FHVYOKPNQOH7X3MLL6BHRK33WUNPHP3ZLY4JWPEGNXLNB3SNPBY6E';
+
+      const res = await app.request('/api/v1/verify/zk-proof', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Payment': 'tx_zk_prod_501',
+        },
+        body: JSON.stringify({
+          ...validProofPayload,
+          agentAddress: validAddress,
+        }),
+      });
+
+      expect(res.status).toBe(501);
     });
   });
 });
