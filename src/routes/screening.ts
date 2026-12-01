@@ -21,12 +21,19 @@ import {
 } from "../services/screening.js";
 import {
   resolveWalletIdentity,
+  resolveWalletIdentityAsync,
   registerWalletIdentity,
+  registerWalletIdentityAsync,
+  hasResolutionSupabaseStore,
 } from "../services/resolution.js";
 import {
   logScreening,
+  logScreeningAsync,
   getAuditLog,
   getAuditSummary,
+  queryAuditLog,
+  queryAuditSummary,
+  hasAuditSupabaseStore,
 } from "../services/audit.js";
 import {
   initializeWatchlist,
@@ -208,11 +215,12 @@ app.post("/screen", async (c) => {
   }
   const config = { ...SCREENING_CONFIG, ...body.config };
 
-  // Check if wallet has a verified owner
-  // Performance optimization: Call resolveWalletIdentity directly to avoid redundant hasVerifiedOwner Map lookups.
+  // Check if wallet has a verified owner (in-memory cache + Supabase fallback)
   let resolvedOwner = beneficialOwner;
   if (!resolvedOwner) {
-    const identity = resolveWalletIdentity(address);
+    const identity = hasResolutionSupabaseStore()
+      ? await resolveWalletIdentityAsync(address)
+      : resolveWalletIdentity(address);
     if (identity?.verifiedOwner) {
       resolvedOwner = identity.verifiedOwner.name;
     }
@@ -221,8 +229,20 @@ app.post("/screen", async (c) => {
   // Run screening
   const result = screenSanctions(address, resolvedOwner, watchlist, config);
 
-  // Log to audit
-  logScreening(result);
+  // Log to audit (in-memory, disk, and Supabase when configured)
+  if (hasAuditSupabaseStore()) {
+    await logScreeningAsync({
+      ...result,
+      walletAddress: address,
+      beneficialOwner: resolvedOwner || undefined,
+    });
+  } else {
+    logScreening({
+      ...result,
+      walletAddress: address,
+      beneficialOwner: resolvedOwner || undefined,
+    });
+  }
 
   // Add compliance flag
   const screeningResult: {
@@ -333,14 +353,28 @@ app.post("/screen/bulk", async (c) => {
     const t = targets[i];
     let owner = t.beneficialOwner;
     if (!owner) {
-      const identity = resolveWalletIdentity(t.address);
+      const identity = hasResolutionSupabaseStore()
+        ? await resolveWalletIdentityAsync(t.address)
+        : resolveWalletIdentity(t.address);
       if (identity?.verifiedOwner) {
         owner = identity.verifiedOwner.name;
       }
     }
 
     const result = screenSanctions(t.address, owner, watchlist, config);
-    logScreening(result);
+    if (hasAuditSupabaseStore()) {
+      await logScreeningAsync({
+        ...result,
+        walletAddress: t.address,
+        beneficialOwner: owner || undefined,
+      });
+    } else {
+      logScreening({
+        ...result,
+        walletAddress: t.address,
+        beneficialOwner: owner || undefined,
+      });
+    }
 
     const status = result.status;
     if (status === "NO_MATCH_FOUND") {
@@ -386,7 +420,7 @@ app.post("/screen/bulk", async (c) => {
  *   before: ISO timestamp
  *   result: NO_MATCH_FOUND | POTENTIAL_MATCH | MATCH_REQUIRES_REVIEW | ERROR
  */
-app.get("/audit", (c) => {
+app.get("/audit", async (c) => {
   // Security: Sanitize and bound limit query parameter to prevent negative array slice offsets or DoS
   const limitParam = c.req.query("limit");
   let limit = 100;
@@ -436,15 +470,19 @@ app.get("/audit", (c) => {
     return c.json({ error: "Invalid result parameter: must be a valid audit status" }, 400);
   }
 
-  const entries = getAuditLog({ limit, after, before, result });
+  const entries = hasAuditSupabaseStore()
+    ? await queryAuditLog({ limit, after, before, result })
+    : getAuditLog({ limit, after, before, result });
   return c.json({ success: true, entries });
 });
 
 /**
  * Get audit summary stats.
  */
-app.get("/audit/summary", (c) => {
-  const stats = getAuditSummary();
+app.get("/audit/summary", async (c) => {
+  const stats = hasAuditSupabaseStore()
+    ? await queryAuditSummary()
+    : getAuditSummary();
   return c.json({ success: true, ...stats });
 });
 
@@ -563,12 +601,15 @@ app.post("/register", async (c) => {
     }
   }
 
-  const identity = registerWalletIdentity(address, ownerName, {
+  const regOptions = {
     nationality: nationality || undefined,
     dateOfBirth: dateOfBirth || undefined,
     verificationMethod: verificationMethod || undefined,
     altAddresses: altAddresses || undefined,
-  });
+  };
+  const identity = hasResolutionSupabaseStore()
+    ? await registerWalletIdentityAsync(address, ownerName, regOptions)
+    : registerWalletIdentity(address, ownerName, regOptions);
 
   return c.json({ success: true, identity });
 });

@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import {
+  createConfiguredSupabaseClient,
+  isNotFoundError,
+  normalizeTimestampToIso,
+  toEpochMs,
+  withSupabaseTimeout,
+} from '../db/supabase.js';
 
 export interface AgentProfile {
   agentAddress: string;
@@ -86,37 +93,37 @@ export class InMemoryKarmaStore {
   }
 }
 
-function withTimeout<T>(promise: PromiseLike<T>, ms: number = 1000): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Supabase request timeout')), ms);
-    Promise.resolve(promise)
-      .then((res) => {
-        clearTimeout(timer);
-        resolve(res);
-      })
-      .catch((err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-  });
-}
-
 export class KarmaService {
   private inMemoryStore: InMemoryKarmaStore;
   private supabase: SupabaseClient | null = null;
 
-  constructor(supabaseUrl?: string, supabaseKey?: string) {
+  constructor(
+    supabaseUrl?: string,
+    supabaseKey?: string,
+    supabaseClient?: SupabaseClient | null,
+  ) {
     this.inMemoryStore = new InMemoryKarmaStore();
-    const url = supabaseUrl ?? process.env.SUPABASE_URL;
-    const key = supabaseKey ?? (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY);
-
-    if (url && key && !url.includes('invalid') && !url.includes('example.com')) {
-      try {
-        this.supabase = createClient(url, key);
-      } catch {
-        this.supabase = null;
-      }
+    if (supabaseClient !== undefined) {
+      this.supabase = supabaseClient;
+    } else {
+      this.supabase = createConfiguredSupabaseClient(supabaseUrl, supabaseKey);
     }
+  }
+
+  public calculateTierNumber(score: number): number {
+    if (typeof score !== 'number' || !Number.isFinite(score) || score < 300) return 0;
+    if (score < 600) return 1;
+    if (score < 850) return 2;
+    return 3;
+  }
+
+  public tierNumberToLabel(tier: unknown, score: number): string {
+    if (tier === 0 || tier === '0') return 'Tier 0 (Unscored)';
+    if (tier === 1 || tier === '1') return 'Tier 1 (Emerging)';
+    if (tier === 2 || tier === '2') return 'Tier 2 (Established)';
+    if (tier === 3 || tier === '3') return 'Tier 3 (Seasoned)';
+    if (typeof tier === 'string' && tier.trim().length > 0) return tier;
+    return this.calculateTier(score);
   }
 
   public calculateTier(score: number): string {
@@ -131,55 +138,67 @@ export class KarmaService {
 
   public async getProfile(address: string): Promise<KarmaRecord> {
     if (this.supabase) {
-      try {
-        const [profileRes, eventsRes] = await Promise.all([
-          withTimeout<any>(
-            this.supabase
-              .from('agent_profiles')
-              .select('*')
-              .eq('agent_address', address)
-              .single(),
-            1000
-          ),
-          withTimeout<any>(
-            this.supabase
-              .from('karma_events')
-              .select('*')
-              .eq('agent_address', address)
-              .order('timestamp', { ascending: true }),
-            1000
-          ),
-        ]);
+      const [profileRes, eventsRes] = await Promise.all([
+        withSupabaseTimeout<any>(
+          this.supabase
+            .from('agent_profiles')
+            .select('*')
+            .eq('agent_address', address)
+            .single(),
+          2000
+        ),
+        withSupabaseTimeout<any>(
+          this.supabase
+            .from('karma_events')
+            .select('*')
+            .eq('agent_address', address)
+            .order('timestamp', { ascending: true }),
+          2000
+        ),
+      ]);
 
-        const profile = profileRes?.data;
-        const events = eventsRes?.data;
+      if (profileRes?.error && !isNotFoundError(profileRes.error)) {
+        console.error('[Karma] Supabase agent_profiles query failed:', profileRes.error);
+        throw new Error(
+          `Failed to load agent profile from Supabase: ${profileRes.error.message || 'Unknown error'}`
+        );
+      }
 
-        if (profile) {
-          const mappedEvents: KarmaEvent[] = (events || []).map((e: any) => ({
-            id: e.id,
-            agentAddress: e.agent_address,
-            eventType: e.event_type,
-            amount: e.amount,
-            reason: e.reason,
-            timestamp: e.timestamp,
-            txid: e.txid,
-          }));
+      if (eventsRes?.error) {
+        console.error('[Karma] Supabase karma_events query failed:', eventsRes.error);
+        throw new Error(
+          `Failed to load karma events from Supabase: ${eventsRes.error.message || 'Unknown error'}`
+        );
+      }
 
-          const rawScore = Number(profile.karma_score);
-          const score = Number.isFinite(rawScore) ? rawScore : 100;
-          return {
-            agentAddress: address,
-            score,
-            tier: profile.tier || this.calculateTier(score),
-            totalEvents: mappedEvents.length,
-            lastUpdated: profile.last_updated || new Date().toISOString(),
-            events: mappedEvents,
-            riskFlags: profile.risk_flags || [],
-            registeredAt: profile.registered_at,
-          };
-        }
-      } catch {
-        // Fallback to in-memory store
+      const profile = profileRes?.data;
+      const events = eventsRes?.data;
+
+      if (profile) {
+        const mappedEvents: KarmaEvent[] = (events || []).map((e: any) => ({
+          id: e.id,
+          agentAddress: e.agent_address,
+          eventType: e.event_type,
+          amount: Number(e.amount),
+          reason: e.reason,
+          timestamp: normalizeTimestampToIso(e.timestamp),
+          txid: e.txid ?? undefined,
+        }));
+
+        const rawScore = Number(profile.karma_score);
+        const score = Number.isFinite(rawScore) ? rawScore : 100;
+        const lastUpdated = normalizeTimestampToIso(profile.last_updated);
+        const registeredAt = normalizeTimestampToIso(profile.registered_at, lastUpdated);
+        return {
+          agentAddress: address,
+          score,
+          tier: this.tierNumberToLabel(profile.tier, score),
+          totalEvents: mappedEvents.length,
+          lastUpdated,
+          events: mappedEvents,
+          riskFlags: Array.isArray(profile.risk_flags) ? profile.risk_flags : [],
+          registeredAt,
+        };
       }
     }
 
@@ -242,42 +261,48 @@ export class KarmaService {
       delta = -amount;
     }
 
-    const now = new Date().toISOString();
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
 
     // Performance optimization: Retrieve scalar profile data directly from in-memory store or target DB table
     // instead of calling getProfile() which executes full events query and array cloning prior to event insertion.
     let currentScore = 100;
-    let registeredAt = now;
+    let registeredAtMs = nowMs;
 
     const existingProfile = this.inMemoryStore.getProfile(agentAddress);
     if (existingProfile) {
       currentScore = existingProfile.karmaScore;
-      registeredAt = existingProfile.registeredAt;
+      registeredAtMs = toEpochMs(existingProfile.registeredAt, nowMs);
     } else if (this.supabase) {
-      try {
-        const profileRes = await withTimeout<any>(
-          this.supabase
-            .from('agent_profiles')
-            .select('karma_score, registered_at')
-            .eq('agent_address', agentAddress)
-            .single(),
-          1000
+      const profileRes = await withSupabaseTimeout<any>(
+        this.supabase
+          .from('agent_profiles')
+          .select('karma_score, registered_at')
+          .eq('agent_address', agentAddress)
+          .single(),
+        2000
+      );
+      if (profileRes?.error && !isNotFoundError(profileRes.error)) {
+        console.error('[Karma] Supabase agent_profiles lookup failed:', profileRes.error);
+        throw new Error(
+          `Failed to load agent profile before recording event: ${profileRes.error.message || 'Unknown error'}`
         );
-        if (profileRes?.data) {
-          currentScore = profileRes.data.karma_score ?? 100;
-          registeredAt = profileRes.data.registered_at || now;
-        }
-      } catch {
-        // Fallback to defaults
+      }
+      if (profileRes?.data) {
+        const parsedScore = Number(profileRes.data.karma_score);
+        currentScore = Number.isFinite(parsedScore) ? parsedScore : 100;
+        registeredAtMs = toEpochMs(profileRes.data.registered_at, nowMs);
       }
     }
 
+    const registeredAt = normalizeTimestampToIso(registeredAtMs, now);
     const newScore = Math.max(0, currentScore + delta);
     const newTier = this.calculateTier(newScore);
+    const newTierNumber = this.calculateTierNumber(newScore);
 
     const event: KarmaEvent = {
-      // Use cryptographically secure randomUUID for event identifiers
-      id: `evt_${Date.now()}_${randomUUID()}`,
+      // Match db/migrations/002_karma_ledger.sql karma_events.id UUID PRIMARY KEY
+      id: randomUUID(),
       agentAddress,
       eventType: normalizedType,
       amount,
@@ -287,32 +312,41 @@ export class KarmaService {
     };
 
     if (this.supabase) {
-      try {
-        await Promise.all([
-          withTimeout<any>(
-            this.supabase.from('karma_events').insert({
-              id: event.id,
-              agent_address: agentAddress,
-              event_type: normalizedType,
-              amount,
-              reason: event.reason,
-              txid,
-              timestamp: now,
-            }),
-            1000
-          ),
-          withTimeout<any>(
-            this.supabase.from('agent_profiles').upsert({
-              agent_address: agentAddress,
-              karma_score: newScore,
-              tier: newTier,
-              last_updated: now,
-            }),
-            1000
-          ),
-        ]);
-      } catch {
-        // Fallback to in-memory store
+      // Sequential FK order: agent_profiles must exist before karma_events references agent_address
+      const profileUpsertRes = await withSupabaseTimeout<any>(
+        this.supabase.from('agent_profiles').upsert({
+          agent_address: agentAddress,
+          karma_score: newScore,
+          tier: newTierNumber,
+          registered_at: registeredAtMs,
+          last_updated: nowMs,
+        }),
+        2000
+      );
+      if (profileUpsertRes?.error) {
+        console.error('[Karma] Supabase agent_profiles upsert failed:', profileUpsertRes.error);
+        throw new Error(
+          `Failed to persist agent profile: ${profileUpsertRes.error.message || 'Unknown error'}`
+        );
+      }
+
+      const eventInsertRes = await withSupabaseTimeout<any>(
+        this.supabase.from('karma_events').insert({
+          id: event.id,
+          agent_address: agentAddress,
+          event_type: normalizedType,
+          amount,
+          reason: event.reason,
+          txid: txid ?? null,
+          timestamp: nowMs,
+        }),
+        2000
+      );
+      if (eventInsertRes?.error) {
+        console.error('[Karma] Supabase karma_events insert failed:', eventInsertRes.error);
+        throw new Error(
+          `Failed to persist karma event: ${eventInsertRes.error.message || 'Unknown error'}`
+        );
       }
     }
 
