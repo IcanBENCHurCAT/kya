@@ -1,14 +1,14 @@
 # KYA Service — End-State Architecture & Vision Specification
 
 **Version:** 2.0.0  
-**Status:** Approved  
-**Last Updated:** 2026-08-08  
+**Status:** Approved (Target End-State Spec — see live runtime notes below)  
+**Last Updated:** 2026-12-01  
 
 ---
 
 ## Executive Summary
 
-KYA (Know Your Agent) is a **standalone, mainnet-native trust-data infrastructure service for autonomous AI agents on Algorand**. It converts screening and reputation overhead into a revenue-generating micro-service by pairing **HTTP 402 (x402) micro-payments** with **Algorand Box Storage Karma ledgers**, **OFAC sanctions fuzzy screening**, and **privacy-preserving Zero-Knowledge (ZK) identity assertions**.
+KYA (Know Your Agent) is a **standalone, mainnet-native trust-data infrastructure service for autonomous AI agents on Algorand**. It pairs **HTTP 402 (x402) micro-payments** (with a trusted service-to-service `KYA_API_KEY` Bearer bypass and fail-closed `KYA_ADMIN_API_KEY` admin lockdown) with **Algorand Box Storage Karma ledgers**, **OFAC sanctions fuzzy screening**, off-chain email OTP verification, and planned **Zero-Knowledge (ZK) identity assertions** (currently disabled/501 in production).
 
 ---
 
@@ -41,9 +41,13 @@ KYA (Know Your Agent) is a **standalone, mainnet-native trust-data infrastructur
 
 ---
 
-## 📐 1. Dynamic x402 Micro-Payment Architecture (Principle II)
+## 📐 1. Dynamic x402 Micro-Payment & Service Auth Architecture (Principle II)
 
-Every non-health endpoint requires microALGO or ASA payments (USDCa, Asset ID `31566704`).
+Every `/api/v1/*` endpoint requires microALGO or ASA payments (USDCa, Asset ID `31566704`) **unless** the caller presents a valid `Authorization: Bearer <KYA_API_KEY>` token (trusted service-to-service bypass, setting `X-Auth-Mode: service-api-key`).
+
+### 1.0 Service-to-Service Bypass & Admin Endpoint Lockdown
+- **Service API Key (`KYA_API_KEY`)**: Shared secret held by trusted internal consumers (e.g., `algo-bounty` gateway) and `kya-service`. Verified in constant time via `hasValidServiceApiKey()` in `src/middleware/admin-auth.ts`. Rotate simultaneously in both services.
+- **Admin API Key (`KYA_ADMIN_API_KEY`)**: Operator-only secret protecting state-mutating and audit endpoints (`POST /api/v1/karma/event`, `POST /api/v1/event`, `POST /api/v1/register`, `POST /api/v1/watchlist/refresh`, `GET /api/v1/audit`, `GET /api/v1/audit/summary`) via `requireAdminAuth()`. Accepts either `KYA_ADMIN_API_KEY` or `KYA_API_KEY`, returns HTTP `401` on invalid/missing tokens, and fails closed with HTTP `503` when neither key is configured. Rotate independently of `KYA_API_KEY`.
 
 ### 1.1 Atomic Revenue Waterfall (Algorand Group Txn)
 Payments are split atomically at the smart contract level:
@@ -161,7 +165,7 @@ SDK interceptor modules auto-sign x402 payments and enforce Karma thresholds acr
 ## ⚖️ 5. Privacy Architecture & Data Minimization (Principle VI & VII)
 
 1. **Zero On-Chain PII (GDPR Art. 17)**:
-   Storing raw PII or un-salted hashes on an immutable ledger violates GDPR. KYA uses **off-chain identity storage** (with zero on-chain PII) and on-chain **Groth16 zk-SNARK proof verification**.
+   Storing raw PII or un-salted hashes on an immutable ledger violates GDPR. KYA uses **off-chain identity storage** (with zero on-chain PII). End-state design includes on-chain **Groth16 zk-SNARK proof verification** (planned/deferred; no Groth16 verifier or verification key is currently configured, so `POST /api/v1/verify/zk-proof` fails closed with HTTP `501` in production and only exposes a structural stub when `NODE_ENV !== 'production'` and `KYA_ENABLE_STUB_ZKP=true`).
 2. **Multi-List Fuzzy Screening Engine**:
    OFAC SDN, EU CFSP, UN Security Council, and UK HMT. Combines **Jaro-Winkler ($\ge 0.88$)**, Levenshtein distance, and Double Metaphone phonetic matching.
 3. **Cryptographic Audit Logging**:
