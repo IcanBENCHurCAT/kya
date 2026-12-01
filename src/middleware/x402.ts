@@ -1,6 +1,14 @@
+import { randomUUID } from "node:crypto";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import type { MiddlewareHandler } from "hono";
 import { AlgorandClient } from "../algorand/client.js";
 import { hasValidServiceApiKey } from "./admin-auth.js";
+import {
+  createConfiguredSupabaseClient,
+  isTestEnvironment,
+  normalizeTimestampToIso,
+  withSupabaseTimeout,
+} from "../db/supabase.js";
 
 export interface X402Options {
   priceMicroAlgo?: number;
@@ -11,6 +19,7 @@ export interface X402Options {
   algorandClient?: AlgorandClient;
   skipOnChainVerification?: boolean;
   apiKey?: string;
+  supabaseClient?: SupabaseClient | null;
 }
 
 export interface PaymentVerificationResult {
@@ -99,6 +108,44 @@ export interface X402Receipt {
 // Security: Bound maximum size of redeemed payment receipts cache to prevent uncontrolled memory growth (DoS)
 export const MAX_RECEIPTS_CAP = 10000;
 const usedTxIds: Map<string, X402Receipt> = new Map();
+let configuredX402SupabaseClient: SupabaseClient | null | undefined = undefined;
+
+/**
+ * Configure the Supabase client used by x402 replay protection.
+ * Pass `null` to disable Supabase persistence or `undefined` to reset to env auto-detection.
+ */
+export function configureX402ReceiptStore(
+  client: SupabaseClient | null | undefined,
+): void {
+  configuredX402SupabaseClient = client;
+}
+
+function getReceiptSupabaseClient(options: X402Options): SupabaseClient | null {
+  if (options.supabaseClient !== undefined) {
+    return options.supabaseClient;
+  }
+  if (configuredX402SupabaseClient !== undefined) {
+    return configuredX402SupabaseClient;
+  }
+  if (isTestEnvironment()) {
+    return null;
+  }
+  configuredX402SupabaseClient = createConfiguredSupabaseClient();
+  return configuredX402SupabaseClient;
+}
+
+function cacheX402Receipt(receipt: X402Receipt): void {
+  // Security: Evict oldest receipt entry if capacity is reached to prevent memory exhaustion
+  // Performance optimization: Bounded FIFO eviction prevents unbounded memory growth
+  // and V8 garbage collection pauses under high micro-payment traffic volume.
+  if (usedTxIds.size >= MAX_RECEIPTS_CAP && !usedTxIds.has(receipt.txid)) {
+    const oldestKey = usedTxIds.keys().next().value;
+    if (oldestKey !== undefined) {
+      usedTxIds.delete(oldestKey);
+    }
+  }
+  usedTxIds.set(receipt.txid, receipt);
+}
 
 export function resetX402Receipts(): void {
   usedTxIds.clear();
@@ -185,7 +232,7 @@ export function x402PaymentGate(options: X402Options = {}): MiddlewareHandler {
       );
     }
 
-    // Replay attack protection: check if txid has already been used
+    // Replay attack protection: fast-path in-memory check, then Supabase x402_receipts check
     if (usedTxIds.has(paymentTxId)) {
       return c.json(
         {
@@ -194,6 +241,57 @@ export function x402PaymentGate(options: X402Options = {}): MiddlewareHandler {
         },
         400,
       );
+    }
+
+    const receiptDb = getReceiptSupabaseClient(options);
+    if (receiptDb) {
+      try {
+        const lookupRes = await withSupabaseTimeout<any>(
+          receiptDb
+            .from("x402_receipts")
+            .select("receipt_id, txid, payer_address, amount_micro_algo, endpoint, timestamp")
+            .eq("txid", paymentTxId)
+            .maybeSingle(),
+          2000,
+        );
+        if (lookupRes?.error) {
+          console.error("[x402] Supabase receipt lookup failed:", lookupRes.error);
+          return c.json(
+            {
+              error: "Service Unavailable",
+              message: "Payment receipt verification unavailable",
+            },
+            503,
+          );
+        }
+        if (lookupRes?.data) {
+          const existing = lookupRes.data;
+          cacheX402Receipt({
+            receiptId: existing.receipt_id || `receipt_${paymentTxId}`,
+            txid: paymentTxId,
+            payerAddress: existing.payer_address ?? undefined,
+            amountMicroAlgo: Number(existing.amount_micro_algo ?? price),
+            endpoint: existing.endpoint || path,
+            timestamp: normalizeTimestampToIso(existing.timestamp),
+          });
+          return c.json(
+            {
+              error: "Bad Request",
+              message: "Transaction ID already redeemed",
+            },
+            400,
+          );
+        }
+      } catch (err) {
+        console.error("[x402] Supabase receipt lookup error:", err);
+        return c.json(
+          {
+            error: "Service Unavailable",
+            message: "Payment receipt verification unavailable",
+          },
+          503,
+        );
+      }
     }
 
     let payerAddress: string | undefined;
@@ -231,26 +329,61 @@ export function x402PaymentGate(options: X402Options = {}): MiddlewareHandler {
       payerAddress = verification.payerAddress;
     }
 
+    const nowMs = Date.now();
     const receipt: X402Receipt = {
-      receiptId: `receipt_${paymentTxId}_${Date.now()}`,
+      receiptId: `receipt_${paymentTxId}_${nowMs}`,
       txid: paymentTxId,
       payerAddress,
       amountMicroAlgo: price,
       endpoint: path,
-      timestamp: new Date().toISOString(),
+      timestamp: new Date(nowMs).toISOString(),
     };
 
-    // Security: Evict oldest receipt entry if capacity is reached to prevent memory exhaustion
-    // Performance optimization: Bounded FIFO eviction prevents unbounded memory growth
-    // and V8 garbage collection pauses under high micro-payment traffic volume.
-    if (usedTxIds.size >= MAX_RECEIPTS_CAP) {
-      const oldestKey = usedTxIds.keys().next().value;
-      if (oldestKey !== undefined) {
-        usedTxIds.delete(oldestKey);
+    if (receiptDb) {
+      try {
+        const insertRes = await withSupabaseTimeout<any>(
+          receiptDb.from("x402_receipts").insert({
+            receipt_id: randomUUID(),
+            txid: paymentTxId,
+            payer_address: payerAddress || "unknown",
+            amount_micro_algo: price,
+            endpoint: path,
+            timestamp: nowMs,
+          }),
+          2000,
+        );
+        if (insertRes?.error) {
+          if (insertRes.error.code === "23505") {
+            return c.json(
+              {
+                error: "Bad Request",
+                message: "Transaction ID already redeemed",
+              },
+              400,
+            );
+          }
+          console.error("[x402] Supabase receipt persistence failed:", insertRes.error);
+          return c.json(
+            {
+              error: "Service Unavailable",
+              message: "Failed to persist payment receipt",
+            },
+            503,
+          );
+        }
+      } catch (err) {
+        console.error("[x402] Supabase receipt persistence error:", err);
+        return c.json(
+          {
+            error: "Service Unavailable",
+            message: "Failed to persist payment receipt",
+          },
+          503,
+        );
       }
     }
 
-    usedTxIds.set(paymentTxId, receipt);
+    cacheX402Receipt(receipt);
     c.header("X-Payment-Receipt", receipt.receiptId);
     return await next();
   };

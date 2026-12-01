@@ -11,6 +11,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import {
+  createConfiguredSupabaseClient,
+  isTestEnvironment,
+  normalizeTimestampToIso,
+  toEpochMs,
+  withSupabaseTimeout,
+} from '../db/supabase.js';
 
 export interface AuditEntry {
   id: string;
@@ -39,6 +47,86 @@ let summaryNoMatchFound = 0;
 let summaryPotentialMatch = 0;
 let summaryRequiresReview = 0;
 let summaryErrors = 0;
+
+let configuredAuditSupabaseClient: SupabaseClient | null | undefined = undefined;
+
+/**
+ * Configure the Supabase client used by the audit log store.
+ * Pass `null` to disable Supabase persistence or `undefined` to reset to env auto-detection.
+ */
+export function configureAuditStore(
+  client: SupabaseClient | null | undefined,
+): void {
+  configuredAuditSupabaseClient = client;
+}
+
+/**
+ * Return true when Supabase persistence is active for audit logging.
+ */
+export function hasAuditSupabaseStore(): boolean {
+  return getAuditSupabaseClient() !== null;
+}
+
+function getAuditSupabaseClient(): SupabaseClient | null {
+  if (configuredAuditSupabaseClient !== undefined) {
+    return configuredAuditSupabaseClient;
+  }
+  if (isTestEnvironment()) {
+    return null;
+  }
+  configuredAuditSupabaseClient = createConfiguredSupabaseClient();
+  return configuredAuditSupabaseClient;
+}
+
+function mapSupabaseAuditRow(row: any): AuditEntry {
+  return {
+    id: row.id,
+    timestamp: normalizeTimestampToIso(row.timestamp),
+    eventType: row.event_type,
+    walletAddress: row.wallet_address ?? undefined,
+    beneficialOwner: row.beneficial_owner ?? undefined,
+    result: row.result,
+    confidence: Number(row.confidence ?? 0),
+    matchedEntries: Array.isArray(row.matched_entries) ? row.matched_entries : [],
+    matchedListNames: Array.isArray(row.matched_list_names) ? row.matched_list_names : [],
+    screenableTarget: row.screenable_target,
+    details: row.details ?? undefined,
+    metadata: row.metadata ?? undefined,
+  };
+}
+
+/**
+ * Persist an AuditEntry to Supabase `screening_audit_logs` when configured.
+ */
+export async function persistAuditEntry(entry: AuditEntry): Promise<void> {
+  const client = getAuditSupabaseClient();
+  if (!client) return;
+
+  const res = await withSupabaseTimeout<any>(
+    client.from('screening_audit_logs').insert({
+      id: entry.id,
+      timestamp: toEpochMs(entry.timestamp),
+      event_type: entry.eventType,
+      wallet_address: entry.walletAddress ?? null,
+      beneficial_owner: entry.beneficialOwner ?? null,
+      result: entry.result,
+      confidence: entry.confidence,
+      matched_entries: entry.matchedEntries,
+      matched_list_names: entry.matchedListNames,
+      screenable_target: entry.screenableTarget,
+      details: entry.details ?? null,
+      metadata: entry.metadata ?? null,
+    }),
+    2000,
+  );
+
+  if (res?.error) {
+    console.error('[Audit] Supabase screening_audit_logs insert failed:', res.error);
+    throw new Error(
+      `Failed to persist screening audit log: ${res.error.message || 'Unknown error'}`,
+    );
+  }
+}
 
 function incrementSummaryCounters(entry: AuditEntry): void {
   if (entry.result === 'NO_MATCH_FOUND') summaryNoMatchFound++;
@@ -77,7 +165,10 @@ function insertAuditEntryChronological(entry: AuditEntry): void {
   auditLog.splice(low, 0, entry);
 }
 
-function pushAuditEntry(entry: AuditEntry): void {
+function pushAuditEntry(
+  entry: AuditEntry,
+  options: { skipSupabase?: boolean } = {},
+): void {
   insertAuditEntryChronological(entry);
   if (auditLog.length > MAX_AUDIT_LOG_CAP) {
     const evictedCount = auditLog.length - MAX_AUDIT_LOG_CAP;
@@ -88,6 +179,12 @@ function pushAuditEntry(entry: AuditEntry): void {
   }
   incrementSummaryCounters(entry);
   persistAuditLog();
+
+  if (!options.skipSupabase && getAuditSupabaseClient()) {
+    persistAuditEntry(entry).catch((err) => {
+      console.error('[Audit] Background Supabase persist failed:', err);
+    });
+  }
 }
 
 const AUDIT_LOG_PATH = path.join(
@@ -96,8 +193,35 @@ const AUDIT_LOG_PATH = path.join(
   'audit-log.json',
 );
 
+function buildScreeningAuditEntry(result: {
+  screened: string;
+  status: 'NO_MATCH_FOUND' | 'POTENTIAL_MATCH' | 'MATCH_REQUIRES_REVIEW';
+  confidence: number;
+  matchedEntries: { name: string }[];
+  matchedListNames: string[];
+  details: string;
+  timestamp: string;
+  walletAddress?: string;
+  beneficialOwner?: string;
+}): AuditEntry {
+  return {
+    id: randomUUID(),
+    timestamp: result.timestamp,
+    eventType: 'screening',
+    walletAddress: result.walletAddress,
+    beneficialOwner: result.beneficialOwner,
+    screenableTarget: result.screened,
+    result: result.status,
+    confidence: result.confidence,
+    matchedEntries: result.matchedEntries.map(e => e.name),
+    matchedListNames: result.matchedListNames,
+    details: result.details,
+  };
+}
+
 /**
- * Log a screening operation.
+ * Log a screening operation (synchronously updates bounded ring + debounced disk log,
+ * and triggers background Supabase write when configured).
  */
 export function logScreening(result: {
   screened: string;
@@ -107,20 +231,32 @@ export function logScreening(result: {
   matchedListNames: string[];
   details: string;
   timestamp: string;
+  walletAddress?: string;
+  beneficialOwner?: string;
 }): AuditEntry {
-  const entry: AuditEntry = {
-    id: randomUUID(),
-    timestamp: result.timestamp,
-    eventType: 'screening',
-    screenableTarget: result.screened,
-    result: result.status,
-    confidence: result.confidence,
-    matchedEntries: result.matchedEntries.map(e => e.name),
-    matchedListNames: result.matchedListNames,
-    details: result.details,
-  };
-
+  const entry = buildScreeningAuditEntry(result);
   pushAuditEntry(entry);
+  return entry;
+}
+
+/**
+ * Log a screening operation and await Supabase persistence when configured so
+ * persistence failures surface cleanly to callers/tests.
+ */
+export async function logScreeningAsync(result: {
+  screened: string;
+  status: 'NO_MATCH_FOUND' | 'POTENTIAL_MATCH' | 'MATCH_REQUIRES_REVIEW';
+  confidence: number;
+  matchedEntries: { name: string }[];
+  matchedListNames: string[];
+  details: string;
+  timestamp: string;
+  walletAddress?: string;
+  beneficialOwner?: string;
+}): Promise<AuditEntry> {
+  const entry = buildScreeningAuditEntry(result);
+  pushAuditEntry(entry, { skipSupabase: true });
+  await persistAuditEntry(entry);
   return entry;
 }
 
@@ -256,6 +392,131 @@ export function getAuditSummary(): {
     errors: summaryErrors,
     recentScreenings,
   };
+}
+
+/**
+ * Query audit log entries from Supabase when configured, falling back to the
+ * bounded in-memory ring when Supabase is unconfigured.
+ */
+export async function queryAuditLog(
+  options: {
+    limit?: number;
+    after?: string;
+    before?: string;
+    result?: 'NO_MATCH_FOUND' | 'POTENTIAL_MATCH' | 'MATCH_REQUIRES_REVIEW' | 'ERROR';
+  } = {},
+): Promise<AuditEntry[]> {
+  const client = getAuditSupabaseClient();
+  if (!client) {
+    return getAuditLog(options);
+  }
+
+  const limit = options.limit || 100;
+  let query: any = client
+    .from('screening_audit_logs')
+    .select('*')
+    .order('timestamp', { ascending: false })
+    .limit(limit);
+
+  if (options.after) {
+    query = query.gte('timestamp', toEpochMs(options.after));
+  }
+  if (options.before) {
+    query = query.lte('timestamp', toEpochMs(options.before));
+  }
+  if (options.result) {
+    query = query.eq('result', options.result);
+  }
+
+  const res = await withSupabaseTimeout<any>(query, 2000);
+  if (res?.error) {
+    console.error('[Audit] Supabase screening_audit_logs query failed:', res.error);
+    throw new Error(
+      `Failed to query screening audit logs: ${res.error.message || 'Unknown error'}`,
+    );
+  }
+
+  return Array.isArray(res?.data) ? res.data.map(mapSupabaseAuditRow) : [];
+}
+
+/**
+ * Compute audit summary statistics from Supabase when configured, falling back
+ * to in-memory summary counters when Supabase is unconfigured.
+ */
+export async function queryAuditSummary(): Promise<{
+  total: number;
+  noMatchFound: number;
+  potentialMatch: number;
+  requiresReview: number;
+  errors: number;
+  recentScreenings: number;
+}> {
+  const client = getAuditSupabaseClient();
+  if (!client) {
+    return getAuditSummary();
+  }
+
+  const res = await withSupabaseTimeout<any>(
+    client.from('screening_audit_logs').select('event_type, result, timestamp'),
+    2000,
+  );
+  if (res?.error) {
+    console.error('[Audit] Supabase audit summary query failed:', res.error);
+    throw new Error(
+      `Failed to query screening audit summary: ${res.error.message || 'Unknown error'}`,
+    );
+  }
+
+  const rows: any[] = Array.isArray(res?.data) ? res.data : [];
+  const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+  let noMatchFound = 0;
+  let potentialMatch = 0;
+  let requiresReview = 0;
+  let errors = 0;
+  let recentScreenings = 0;
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (row.result === 'NO_MATCH_FOUND') noMatchFound++;
+    else if (row.result === 'POTENTIAL_MATCH') potentialMatch++;
+    else if (row.result === 'MATCH_REQUIRES_REVIEW') requiresReview++;
+    else if (row.result === 'ERROR') errors++;
+
+    if (row.event_type === 'screening' && toEpochMs(row.timestamp, 0) >= cutoffMs) {
+      recentScreenings++;
+    }
+  }
+
+  return {
+    total: rows.length,
+    noMatchFound,
+    potentialMatch,
+    requiresReview,
+    errors,
+    recentScreenings,
+  };
+}
+
+/**
+ * Hydrate the bounded in-memory audit cache from Supabase on service startup.
+ */
+export async function hydrateAuditLogFromSupabase(limit: number = 500): Promise<number> {
+  const client = getAuditSupabaseClient();
+  if (!client) return 0;
+
+  const entries = await queryAuditLog({ limit });
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (!auditLog.some((existing) => existing.id === entry.id)) {
+      insertAuditEntryChronological(entry);
+      if (auditLog.length > MAX_AUDIT_LOG_CAP) {
+        const evicted = auditLog.shift();
+        if (evicted) decrementSummaryCounters(evicted);
+      }
+      incrementSummaryCounters(entry);
+    }
+  }
+  return entries.length;
 }
 
 let persistTimer: NodeJS.Timeout | null = null;

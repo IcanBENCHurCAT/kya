@@ -28,7 +28,7 @@ import a2aApp from "./routes/a2a.js";
 import { x402PaymentGate } from "./middleware/x402.js";
 import { createVerificationRoutes } from "./routes/verification-routes.js";
 import { initializeWatchlist } from "./services/watchlist-updater.js";
-import { loadAuditLog, flushAuditLog } from "./services/audit.js";
+import { loadAuditLog, flushAuditLog, hydrateAuditLogFromSupabase } from "./services/audit.js";
 import { generateSigningKey } from "./utils/crypto.js";
 import { ClaimStore } from "./verification/claim-store.js";
 import { AttemptStore } from "./verification/attempt-store.js";
@@ -510,8 +510,11 @@ async function main() {
     hostname: "0.0.0.0",
   });
 
-  // Load audit log from disk
+  // Load audit log from disk and hydrate recent entries from Supabase if configured
   loadAuditLog();
+  hydrateAuditLogFromSupabase().catch((err) =>
+    console.error("[Audit] Supabase hydration failed:", err),
+  );
 
 
   // Initialize watchlists asynchronously
