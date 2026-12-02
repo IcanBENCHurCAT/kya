@@ -54,6 +54,59 @@ const MAX_STRING_LENGTH = 255;
 const app = new Hono<{ Bindings: AppBindings }>();
 
 /**
+ * Resolve the beneficial owner for a wallet address, falling back to the
+ * in-memory cache if Supabase identity lookup fails during an outage.
+ */
+async function resolveBeneficialOwner(
+  address: string,
+  beneficialOwner?: string | null,
+): Promise<string | undefined> {
+  if (beneficialOwner) {
+    return beneficialOwner;
+  }
+
+  let identity = null;
+  if (hasResolutionSupabaseStore()) {
+    try {
+      identity = await resolveWalletIdentityAsync(address);
+    } catch (err) {
+      console.error(
+        "[Screening] Supabase wallet identity resolution failed, falling back to in-memory cache:",
+        err,
+      );
+      identity = resolveWalletIdentity(address);
+    }
+  } else {
+    identity = resolveWalletIdentity(address);
+  }
+
+  return identity?.verifiedOwner?.name;
+}
+
+/**
+ * Record a screening audit entry, keeping the in-memory/disk audit entry if
+ * Supabase persistence fails during an outage.
+ */
+async function recordScreeningAudit(
+  entry: Parameters<typeof logScreening>[0],
+): Promise<void> {
+  if (hasAuditSupabaseStore()) {
+    try {
+      await logScreeningAsync(entry);
+    } catch (err) {
+      // logScreeningAsync already appends to the in-memory log and queues disk persistence
+      // before awaiting Supabase, so do not call logScreening again here.
+      console.error(
+        "[Screening] Supabase audit log persistence failed, kept in-memory entry:",
+        err,
+      );
+    }
+  } else {
+    logScreening(entry);
+  }
+}
+
+/**
  * Security: Validate and bound request screening configuration overrides to prevent
  * threshold manipulation attacks or malformed parameters from bypassing sanctions screening.
  */
@@ -216,33 +269,17 @@ app.post("/screen", async (c) => {
   const config = { ...SCREENING_CONFIG, ...body.config };
 
   // Check if wallet has a verified owner (in-memory cache + Supabase fallback)
-  let resolvedOwner = beneficialOwner;
-  if (!resolvedOwner) {
-    const identity = hasResolutionSupabaseStore()
-      ? await resolveWalletIdentityAsync(address)
-      : resolveWalletIdentity(address);
-    if (identity?.verifiedOwner) {
-      resolvedOwner = identity.verifiedOwner.name;
-    }
-  }
+  const resolvedOwner = await resolveBeneficialOwner(address, beneficialOwner);
 
   // Run screening
   const result = screenSanctions(address, resolvedOwner, watchlist, config);
 
   // Log to audit (in-memory, disk, and Supabase when configured)
-  if (hasAuditSupabaseStore()) {
-    await logScreeningAsync({
-      ...result,
-      walletAddress: address,
-      beneficialOwner: resolvedOwner || undefined,
-    });
-  } else {
-    logScreening({
-      ...result,
-      walletAddress: address,
-      beneficialOwner: resolvedOwner || undefined,
-    });
-  }
+  await recordScreeningAudit({
+    ...result,
+    walletAddress: address,
+    beneficialOwner: resolvedOwner || undefined,
+  });
 
   // Add compliance flag
   const screeningResult: {
@@ -351,30 +388,14 @@ app.post("/screen/bulk", async (c) => {
 
   for (let i = 0; i < targetCount; i++) {
     const t = targets[i];
-    let owner = t.beneficialOwner;
-    if (!owner) {
-      const identity = hasResolutionSupabaseStore()
-        ? await resolveWalletIdentityAsync(t.address)
-        : resolveWalletIdentity(t.address);
-      if (identity?.verifiedOwner) {
-        owner = identity.verifiedOwner.name;
-      }
-    }
+    const owner = await resolveBeneficialOwner(t.address, t.beneficialOwner);
 
     const result = screenSanctions(t.address, owner, watchlist, config);
-    if (hasAuditSupabaseStore()) {
-      await logScreeningAsync({
-        ...result,
-        walletAddress: t.address,
-        beneficialOwner: owner || undefined,
-      });
-    } else {
-      logScreening({
-        ...result,
-        walletAddress: t.address,
-        beneficialOwner: owner || undefined,
-      });
-    }
+    await recordScreeningAudit({
+      ...result,
+      walletAddress: t.address,
+      beneficialOwner: owner || undefined,
+    });
 
     const status = result.status;
     if (status === "NO_MATCH_FOUND") {
@@ -607,9 +628,22 @@ app.post("/register", async (c) => {
     verificationMethod: verificationMethod || undefined,
     altAddresses: altAddresses || undefined,
   };
-  const identity = hasResolutionSupabaseStore()
-    ? await registerWalletIdentityAsync(address, ownerName, regOptions)
-    : registerWalletIdentity(address, ownerName, regOptions);
+  let identity;
+  if (hasResolutionSupabaseStore()) {
+    try {
+      identity = await registerWalletIdentityAsync(address, ownerName, regOptions);
+    } catch (err) {
+      console.error(
+        "[Screening] Supabase wallet identity registration failed, kept in-memory entry:",
+        err,
+      );
+      identity =
+        resolveWalletIdentity(address) ??
+        registerWalletIdentity(address, ownerName, regOptions);
+    }
+  } else {
+    identity = registerWalletIdentity(address, ownerName, regOptions);
+  }
 
   return c.json({ success: true, identity });
 });
