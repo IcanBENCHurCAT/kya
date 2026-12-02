@@ -1,10 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Hono } from 'hono';
+import { generateAccount } from 'algosdk';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { KarmaService } from '../src/services/karma.js';
 import {
   clearAuditLog,
   configureAuditStore,
+  getAuditLog,
   logScreeningAsync,
   queryAuditLog,
   queryAuditSummary,
@@ -13,6 +15,7 @@ import {
   clearWalletIdentities,
   configureResolutionStore,
   registerWalletIdentityAsync,
+  resolveWalletIdentity,
   resolveWalletIdentityAsync,
 } from '../src/services/resolution.js';
 import {
@@ -608,6 +611,234 @@ describe('Supabase Persistence & Karma Schema Alignment (#317)', () => {
       const summaryJson = await summaryRes.json();
       expect(summaryJson.total).toBe(1);
       expect(summaryJson.recentScreenings).toBe(1);
+    });
+
+    it('returns 200 on POST /api/v1/register during Supabase outage and retains in-memory identity (#325)', async () => {
+      const outageClient = {
+        from: vi.fn((table: string) => {
+          if (table === 'wallet_identities') {
+            return {
+              upsert: async () => ({
+                data: null,
+                error: { code: '08006', message: 'connection failure' },
+              }),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      } as unknown as SupabaseClient;
+
+      configureResolutionStore(outageClient);
+
+      const res = await app.request('/api/v1/register', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Payment': 'tx_outage_reg_err_1',
+          Authorization: 'Bearer test-persistence-admin-key',
+        },
+        body: JSON.stringify({
+          address: TEST_WALLET,
+          ownerName: 'Outage Resilient Entity',
+          nationality: 'US',
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      const json = await res.json();
+      expect(json.success).toBe(true);
+      expect(json.identity.walletAddress).toBe(TEST_WALLET);
+      expect(json.identity.verifiedOwner?.name).toBe('Outage Resilient Entity');
+      expect(resolveWalletIdentity(TEST_WALLET)?.verifiedOwner?.name).toBe(
+        'Outage Resilient Entity',
+      );
+      expect(consoleErrorSpy).toHaveBeenCalled();
+
+      // Also verify rejected-promise outage on wallet_identities upsert
+      const secondWallet = generateAccount().addr.toString();
+      const rejectingClient = {
+        from: vi.fn(() => ({
+          upsert: async () => {
+            throw new Error('Supabase ECONNREFUSED');
+          },
+        })),
+      } as unknown as SupabaseClient;
+
+      configureResolutionStore(rejectingClient);
+      consoleErrorSpy.mockClear();
+
+      const resReject = await app.request('/api/v1/register', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Payment': 'tx_outage_reg_reject_1',
+          Authorization: 'Bearer test-persistence-admin-key',
+        },
+        body: JSON.stringify({
+          address: secondWallet,
+          ownerName: 'Second Outage Entity',
+        }),
+      });
+
+      expect(resReject.status).toBe(200);
+      const jsonReject = await resReject.json();
+      expect(jsonReject.success).toBe(true);
+      expect(jsonReject.identity.walletAddress).toBe(secondWallet);
+      expect(jsonReject.identity.verifiedOwner?.name).toBe('Second Outage Entity');
+      expect(consoleErrorSpy).toHaveBeenCalled();
+    });
+
+    it('returns 200 on POST /api/v1/screen during Supabase outage without duplicating audit entries (#325)', async () => {
+      const outageClient = {
+        from: vi.fn((table: string) => {
+          if (table === 'wallet_identities') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  maybeSingle: async () => ({
+                    data: null,
+                    error: { code: '08006', message: 'connection failure' },
+                  }),
+                }),
+              }),
+            };
+          }
+          if (table === 'screening_audit_logs') {
+            return {
+              insert: async () => ({
+                data: null,
+                error: { code: '08006', message: 'connection failure' },
+              }),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      } as unknown as SupabaseClient;
+
+      configureResolutionStore(outageClient);
+      configureAuditStore(outageClient);
+
+      const res = await app.request('/api/v1/screen', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Payment': 'tx_outage_screen_1',
+        },
+        body: JSON.stringify({ address: TEST_WALLET }),
+      });
+
+      expect(res.status).toBe(200);
+      const json = await res.json();
+      expect(json.success).toBe(true);
+      expect(json.result).toBeDefined();
+      expect(json.result.status).toBe('NO_MATCH_FOUND');
+      expect(json.screeningResult).toMatchObject({
+        status: 'NO_MATCH_FOUND',
+        recommendation: 'NO_ACTION_REQUIRED',
+      });
+      expect(consoleErrorSpy).toHaveBeenCalled();
+      expect(getAuditLog()).toHaveLength(1);
+
+      // Also verify rejected-promise outage on both resolution select and audit insert
+      const rejectingClient = {
+        from: vi.fn((table: string) => {
+          if (table === 'wallet_identities') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  maybeSingle: async () => {
+                    throw new Error('Supabase timeout');
+                  },
+                }),
+              }),
+            };
+          }
+          if (table === 'screening_audit_logs') {
+            return {
+              insert: async () => {
+                throw new Error('Supabase timeout');
+              },
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      } as unknown as SupabaseClient;
+
+      configureResolutionStore(rejectingClient);
+      configureAuditStore(rejectingClient);
+      consoleErrorSpy.mockClear();
+
+      const resReject = await app.request('/api/v1/screen', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Payment': 'tx_outage_screen_reject_1',
+        },
+        body: JSON.stringify({ address: TEST_WALLET }),
+      });
+
+      expect(resReject.status).toBe(200);
+      const jsonReject = await resReject.json();
+      expect(jsonReject.success).toBe(true);
+      expect(jsonReject.result).toBeDefined();
+      expect(jsonReject.screeningResult).toBeDefined();
+      expect(consoleErrorSpy).toHaveBeenCalled();
+      expect(getAuditLog()).toHaveLength(2);
+    });
+
+    it('returns 200 on POST /api/v1/screen/bulk during Supabase outage (#325)', async () => {
+      const secondWallet = generateAccount().addr.toString();
+      const outageClient = {
+        from: vi.fn((table: string) => {
+          if (table === 'wallet_identities') {
+            return {
+              select: () => ({
+                eq: () => ({
+                  maybeSingle: async () => {
+                    throw new Error('Supabase connection reset');
+                  },
+                }),
+              }),
+            };
+          }
+          if (table === 'screening_audit_logs') {
+            return {
+              insert: async () => ({
+                data: null,
+                error: { code: '57P01', message: 'admin shutdown' },
+              }),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      } as unknown as SupabaseClient;
+
+      configureResolutionStore(outageClient);
+      configureAuditStore(outageClient);
+
+      const res = await app.request('/api/v1/screen/bulk', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Payment': 'tx_outage_bulk_1',
+        },
+        body: JSON.stringify({
+          targets: [{ address: TEST_WALLET }, { address: secondWallet }],
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      const json = await res.json();
+      expect(json.success).toBe(true);
+      expect(json.results).toHaveLength(2);
+      expect(json.summary).toMatchObject({
+        total: 2,
+        noMatchFound: 2,
+        potentialMatch: 0,
+        requiresReview: 0,
+      });
+      expect(consoleErrorSpy).toHaveBeenCalled();
+      expect(getAuditLog()).toHaveLength(2);
     });
   });
 });
