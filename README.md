@@ -71,7 +71,7 @@ npm run typecheck
 # Build TypeScript to dist/
 npm run build
 
-# Execute unified Vitest test suite (376 tests across 27 files)
+# Execute unified Vitest test suite (385 tests across 28 files)
 npm test
 
 # Start development server with hot-reload
