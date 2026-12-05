@@ -21,7 +21,7 @@
     "bcryptjs": "^3.0.3",
     "hono": "^4.13.23",
     "jose": "^6.2.19",
-    "supabase": "^3.3.0"
+    "supabase": "^3.5.0"
   },
   "devDependencies": {
     "@types/bcryptjs": "^3.0.0",
