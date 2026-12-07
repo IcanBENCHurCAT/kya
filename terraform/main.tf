@@ -57,8 +57,12 @@ variable "admin_cidr" {
 # Application Environment Variables
 variable "container_image" {
   type        = string
-  default     = "iad.ocir.io/id1fbfmorrpo/kya-service:latest"
-  description = "Docker image URL for OCI Container Instance (Multi-Arch AMD64/ARM64)"
+  description = "Docker image URL for OCI Container Instance (Multi-Arch AMD64/ARM64). An immutable git-sha tagged image is required."
+
+  validation {
+    condition     = can(regex("^.+:[A-Za-z0-9][A-Za-z0-9._-]*$", var.container_image)) && !endswith(var.container_image, ":latest")
+    error_message = "container_image must carry an explicit immutable tag (for example :<git-sha>); :latest and untagged images are not allowed."
+  }
 }
 
 variable "container_ocpus" {
@@ -93,6 +97,20 @@ variable "algorand_api_token" {
   type      = string
   default   = ""
   sensitive = true
+}
+
+variable "kya_private_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "KYA service private key, required by the production startup guards"
+}
+
+variable "kya_api_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "KYA service API key"
 }
 
 variable "duckdns_subdomain" {
@@ -321,8 +339,7 @@ resource "oci_container_instances_container_instance" "kya_container_instance" {
 
   containers {
     display_name = "kya-service"
-    image_url    = "node:20-alpine"
-    command      = ["sh", "-c", "apk add --no-cache git ca-certificates && rm -rf /kyacode && git clone https://github.com/IcanBENCHurCAT/kya.git /kyacode && cd /kyacode && npm ci --omit=dev && mkdir -p /kyacode/data && npm start"]
+    image_url    = var.container_image
 
 
 
@@ -339,6 +356,8 @@ resource "oci_container_instances_container_instance" "kya_container_instance" {
       "SUPABASE_SERVICE_ROLE_KEY"= var.supabase_key
       "ALGORAND_NETWORK_URL"     = var.algorand_network_url
       "ALGORAND_API_TOKEN"       = var.algorand_api_token
+      "KYA_PRIVATE_KEY"          = var.kya_private_key
+      "KYA_API_KEY"              = var.kya_api_key
       "DUCKDNS_SUBDOMAIN"        = var.duckdns_subdomain
       "DUCKDNS_TOKEN"            = var.duckdns_token
       "KYA_TREASURY_ADDRESS"     = "W5IRXJWPSXNUJVSN2MOEJGTDGKUGFKUDVPTR5ZQVMDG5O4KYD5M3QPG3TE"
