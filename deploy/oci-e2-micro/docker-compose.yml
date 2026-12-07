@@ -1,0 +1,81 @@
+# Co-hosted OCI Always-Free VM.Standard.E2.1.Micro Stack (1 GB RAM + 2 GB swap)
+#
+# Co-location architecture on shared `services-net` bridge network:
+#   - kya (this service):           mem_limit: 192m  (internal :3000 -> https://kya-service.duckdns.org)
+#   - algo-bounty gateway (peer):   mem_limit: 320m  (internal :8080 -> https://algo-bounty.duckdns.org,
+#                                                     configured with KYA_SERVICE_URL=http://kya:3000)
+#   - caddy (shared TLS ingress):   mem_limit: 64m   (ports 80 & 443)
+#   - watchtower (auto-updater):    mem_limit: 32m   (monitors labeled containers every 300s)
+#
+# Add the `gateway` service from algo-bounty into this compose file or a compose override
+# attached to `services-net` so both services share Caddy TLS termination and internal DNS.
+
+services:
+  kya:
+    image: ${KYA_IMAGE:-ghcr.io/icanbenchurcat/kya:latest}
+    container_name: kya
+    restart: unless-stopped
+    mem_limit: 192m
+    memswap_limit: 512m
+    expose:
+      - "3000"
+    env_file:
+      - path: .env.kya
+        required: false
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-${SUPABASE_KEY:-}}
+    volumes:
+      - kya_data:/app/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/v1/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+    networks:
+      - services-net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: caddy
+    restart: unless-stopped
+    mem_limit: 64m
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      kya:
+        condition: service_started
+    networks:
+      - services-net
+
+  watchtower:
+    image: containrrr/watchtower
+    container_name: watchtower
+    restart: unless-stopped
+    mem_limit: 32m
+    command: --cleanup --label-enable --interval 300
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - services-net
+
+networks:
+  services-net:
+    driver: bridge
+
+volumes:
+  kya_data:
+    driver: local
+  caddy_data:
+    driver: local
+  caddy_config:
+    driver: local
