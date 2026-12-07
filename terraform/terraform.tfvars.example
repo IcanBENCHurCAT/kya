@@ -27,3 +27,9 @@ escrow_address        = "W5IRXJWPSXNUJVSN2MOEJGTDGKUGFKUDVPTR5ZQVMDG5O4KYD5M3QPG
 evm_escrow_address    = "0x0000000000000000000000000000000000000000"
 solana_escrow_address = "11111111111111111111111111111111"
 notification_email    = "your-email@example.com"
+
+# Container image and KYA secrets (PLACEHOLDERS ONLY)
+# Real values go in terraform.tfvars (gitignored) or OCI Vault, never in this file.
+container_image = "iad.ocir.io/<tenancy-namespace>/kya-service:<git-sha>"
+kya_private_key = "your_kya_private_key_here"
+kya_api_key     = "your_kya_api_key_here"

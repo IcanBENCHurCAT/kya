@@ -44,11 +44,25 @@ variable "ssh_public_key" {
   description = "Public SSH key to inject into instance"
 }
 
+variable "admin_cidr" {
+  type        = string
+  description = "Operator CIDR allowed SSH access to deployed instances (for example 203.0.113.10/32)"
+
+  validation {
+    condition     = var.admin_cidr != "0.0.0.0/0"
+    error_message = "admin_cidr must not be 0.0.0.0/0; restrict SSH to your own CIDR."
+  }
+}
+
 # Application Environment Variables
 variable "container_image" {
   type        = string
-  default     = "iad.ocir.io/id1fbfmorrpo/kya-service:latest"
-  description = "Docker image URL for OCI Container Instance (Multi-Arch AMD64/ARM64)"
+  description = "Docker image URL for OCI Container Instance (Multi-Arch AMD64/ARM64). An immutable git-sha tagged image is required."
+
+  validation {
+    condition     = can(regex("^.+:[A-Za-z0-9][A-Za-z0-9._-]*$", var.container_image)) && !endswith(var.container_image, ":latest")
+    error_message = "container_image must carry an explicit immutable tag (for example :<git-sha>); :latest and untagged images are not allowed."
+  }
 }
 
 variable "container_ocpus" {
@@ -83,6 +97,20 @@ variable "algorand_api_token" {
   type      = string
   default   = ""
   sensitive = true
+}
+
+variable "kya_private_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "KYA service private key, required by the production startup guards"
+}
+
+variable "kya_api_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "KYA service API key"
 }
 
 variable "duckdns_subdomain" {
@@ -139,7 +167,7 @@ resource "oci_core_route_table" "kya_rt" {
   }
 }
 
-# Security List (Allows SSH 22, HTTP 80, HTTPS 443, App 3000, App 4021)
+# Security List (SSH 22 from var.admin_cidr only, HTTP 80 and HTTPS 443 public for the load balancer, App 3000 from the VCN only)
 resource "oci_core_security_list" "kya_sl" {
   compartment_id = var.compartment_ocid
   vcn_id         = oci_core_vcn.kya_vcn.id
@@ -152,7 +180,7 @@ resource "oci_core_security_list" "kya_sl" {
 
   ingress_security_rules {
     protocol = "6" # TCP
-    source   = "0.0.0.0/0"
+    source   = var.admin_cidr
     tcp_options {
       min = 22
       max = 22
@@ -179,20 +207,10 @@ resource "oci_core_security_list" "kya_sl" {
 
   ingress_security_rules {
     protocol = "6" # TCP
-    source   = "0.0.0.0/0"
+    source   = "10.1.0.0/16"
     tcp_options {
       min = 3000
       max = 3000
-    }
-  }
-
-  # Backend Health Probe port
-  ingress_security_rules {
-    protocol = "6" # TCP
-    source   = "0.0.0.0/0"
-    tcp_options {
-      min = 4021
-      max = 4021
     }
   }
 }
@@ -249,6 +267,30 @@ resource "oci_load_balancer_listener" "kya_listener_http" {
   protocol         = "HTTP"
 }
 
+variable "tls_certificate_name" {
+  type        = string
+  default     = ""
+  description = "Name of the certificate uploaded to the OCI Load Balancer certificate store for the service hostname; leave empty to keep the HTTPS listener disabled"
+}
+
+# Load Balancer Listener (HTTPS 443)
+# Stays disabled until var.tls_certificate_name names a certificate that
+# exists in the OCI Load Balancer certificate store, so terraform apply
+# never references a certificate that does not exist yet.
+resource "oci_load_balancer_listener" "kya_listener_https" {
+  count                    = var.tls_certificate_name != "" ? 1 : 0
+  load_balancer_id         = oci_load_balancer_load_balancer.kya_lb.id
+  name                     = "kya-https-listener"
+  default_backend_set_name = oci_load_balancer_backend_set.kya_backend_set.name
+  port                     = 443
+  protocol                 = "HTTP"
+
+  ssl_configuration {
+    certificate_name        = var.tls_certificate_name
+    verify_peer_certificate = false
+  }
+}
+
 variable "availability_domain_index" {
   type        = number
   default     = 2
@@ -297,8 +339,7 @@ resource "oci_container_instances_container_instance" "kya_container_instance" {
 
   containers {
     display_name = "kya-service"
-    image_url    = "node:20-alpine"
-    command      = ["sh", "-c", "apk add --no-cache git ca-certificates && rm -rf /kyacode && git clone https://github.com/IcanBENCHurCAT/kya.git /kyacode && cd /kyacode && npm ci --omit=dev && mkdir -p /kyacode/data && npm start"]
+    image_url    = var.container_image
 
 
 
@@ -315,6 +356,8 @@ resource "oci_container_instances_container_instance" "kya_container_instance" {
       "SUPABASE_SERVICE_ROLE_KEY"= var.supabase_key
       "ALGORAND_NETWORK_URL"     = var.algorand_network_url
       "ALGORAND_API_TOKEN"       = var.algorand_api_token
+      "KYA_PRIVATE_KEY"          = var.kya_private_key
+      "KYA_API_KEY"              = var.kya_api_key
       "DUCKDNS_SUBDOMAIN"        = var.duckdns_subdomain
       "DUCKDNS_TOKEN"            = var.duckdns_token
       "KYA_TREASURY_ADDRESS"     = "W5IRXJWPSXNUJVSN2MOEJGTDGKUGFKUDVPTR5ZQVMDG5O4KYD5M3QPG3TE"
