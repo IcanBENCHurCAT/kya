@@ -44,6 +44,16 @@ variable "ssh_public_key" {
   description = "Public SSH key to inject into instance"
 }
 
+variable "admin_cidr" {
+  type        = string
+  description = "Operator CIDR allowed SSH access to deployed instances (for example 203.0.113.10/32)"
+
+  validation {
+    condition     = var.admin_cidr != "0.0.0.0/0"
+    error_message = "admin_cidr must not be 0.0.0.0/0; restrict SSH to your own CIDR."
+  }
+}
+
 # Application Environment Variables
 variable "container_image" {
   type        = string
@@ -139,7 +149,7 @@ resource "oci_core_route_table" "kya_rt" {
   }
 }
 
-# Security List (Allows SSH 22, HTTP 80, HTTPS 443, App 3000, App 4021)
+# Security List (SSH 22 from var.admin_cidr only, HTTP 80 and HTTPS 443 public for the load balancer, App 3000 from the VCN only)
 resource "oci_core_security_list" "kya_sl" {
   compartment_id = var.compartment_ocid
   vcn_id         = oci_core_vcn.kya_vcn.id
@@ -152,7 +162,7 @@ resource "oci_core_security_list" "kya_sl" {
 
   ingress_security_rules {
     protocol = "6" # TCP
-    source   = "0.0.0.0/0"
+    source   = var.admin_cidr
     tcp_options {
       min = 22
       max = 22
@@ -179,20 +189,10 @@ resource "oci_core_security_list" "kya_sl" {
 
   ingress_security_rules {
     protocol = "6" # TCP
-    source   = "0.0.0.0/0"
+    source   = "10.1.0.0/16"
     tcp_options {
       min = 3000
       max = 3000
-    }
-  }
-
-  # Backend Health Probe port
-  ingress_security_rules {
-    protocol = "6" # TCP
-    source   = "0.0.0.0/0"
-    tcp_options {
-      min = 4021
-      max = 4021
     }
   }
 }
@@ -247,6 +247,30 @@ resource "oci_load_balancer_listener" "kya_listener_http" {
   default_backend_set_name = oci_load_balancer_backend_set.kya_backend_set.name
   port             = 80
   protocol         = "HTTP"
+}
+
+variable "tls_certificate_name" {
+  type        = string
+  default     = ""
+  description = "Name of the certificate uploaded to the OCI Load Balancer certificate store for the service hostname; leave empty to keep the HTTPS listener disabled"
+}
+
+# Load Balancer Listener (HTTPS 443)
+# Stays disabled until var.tls_certificate_name names a certificate that
+# exists in the OCI Load Balancer certificate store, so terraform apply
+# never references a certificate that does not exist yet.
+resource "oci_load_balancer_listener" "kya_listener_https" {
+  count                    = var.tls_certificate_name != "" ? 1 : 0
+  load_balancer_id         = oci_load_balancer_load_balancer.kya_lb.id
+  name                     = "kya-https-listener"
+  default_backend_set_name = oci_load_balancer_backend_set.kya_backend_set.name
+  port                     = 443
+  protocol                 = "HTTP"
+
+  ssl_configuration {
+    certificate_name        = var.tls_certificate_name
+    verify_peer_certificate = false
+  }
 }
 
 variable "availability_domain_index" {
