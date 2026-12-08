@@ -113,6 +113,13 @@ variable "kya_api_key" {
   description = "KYA service API key"
 }
 
+variable "kya_admin_api_key" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "KYA operator-only admin API key for admin/write endpoints"
+}
+
 variable "duckdns_subdomain" {
   type    = string
   default = "kya-service"
@@ -358,6 +365,7 @@ resource "oci_container_instances_container_instance" "kya_container_instance" {
       "ALGORAND_API_TOKEN"       = var.algorand_api_token
       "KYA_PRIVATE_KEY"          = var.kya_private_key
       "KYA_API_KEY"              = var.kya_api_key
+      "KYA_ADMIN_API_KEY"        = var.kya_admin_api_key
       "DUCKDNS_SUBDOMAIN"        = var.duckdns_subdomain
       "DUCKDNS_TOKEN"            = var.duckdns_token
       "KYA_TREASURY_ADDRESS"     = "W5IRXJWPSXNUJVSN2MOEJGTDGKUGFKUDVPTR5ZQVMDG5O4KYD5M3QPG3TE"
