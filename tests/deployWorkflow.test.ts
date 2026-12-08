@@ -8,6 +8,38 @@ function readRepoFile(relativePath: string): string {
   return fs.readFileSync(path.join(ROOT, relativePath), "utf8");
 }
 
+const SECRET_PATTERNS: Array<{ name: string; regex: RegExp }> = [
+  {
+    name: "UUID token (e.g. DuckDNS token)",
+    regex:
+      /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+  },
+  {
+    name: "PEM private key block",
+    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
+  },
+  {
+    name: "JWT token",
+    regex: /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
+  },
+  {
+    name: "Supabase secret key",
+    regex: /sb_secret_[A-Za-z0-9_-]+/,
+  },
+];
+
+function expectNoHardcodedSecrets(filesToScan: string[]): void {
+  for (const filePath of filesToScan) {
+    const content = fs.readFileSync(filePath, "utf8");
+    for (const { name, regex } of SECRET_PATTERNS) {
+      expect(
+        regex.test(content),
+        `Found ${name} in ${path.relative(ROOT, filePath)}`,
+      ).toBe(false);
+    }
+  }
+}
+
 describe("OCI E2.1.Micro GHCR Deploy Workflow & Stack Bundle", () => {
   it("configures .github/workflows/deploy.yml with GHCR, stale-commit guard, and standardized SSH secrets", () => {
     const deployPath = path.join(ROOT, ".github/workflows/deploy.yml");
@@ -90,34 +122,63 @@ describe("OCI E2.1.Micro GHCR Deploy Workflow & Stack Bundle", () => {
         .filter((fullPath) => fs.statSync(fullPath).isFile()),
     ];
 
-    const secretPatterns: Array<{ name: string; regex: RegExp }> = [
-      {
-        name: "UUID token (e.g. DuckDNS token)",
-        regex:
-          /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
-      },
-      {
-        name: "PEM private key block",
-        regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
-      },
-      {
-        name: "JWT token",
-        regex: /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
-      },
-      {
-        name: "Supabase secret key",
-        regex: /sb_secret_[A-Za-z0-9_-]+/,
-      },
-    ];
+    expectNoHardcodedSecrets(filesToScan);
+  });
+});
 
-    for (const filePath of filesToScan) {
-      const content = fs.readFileSync(filePath, "utf8");
-      for (const { name, regex } of secretPatterns) {
-        expect(
-          regex.test(content),
-          `Found ${name} in ${path.relative(ROOT, filePath)}`,
-        ).toBe(false);
-      }
-    }
+describe("OCI Terraform Deployment Security & Secret Wiring (#318)", () => {
+  it("enforces immutable var.container_image without boot-time git clone", () => {
+    const tf = readRepoFile("terraform/main.tf");
+
+    expect(tf).toContain("image_url    = var.container_image");
+    expect(tf).toContain('!endswith(var.container_image, ":latest")');
+    expect(tf).not.toContain("git clone");
+    expect(tf).not.toContain("node:20-alpine");
+  });
+
+  it("declares and wires KYA_PRIVATE_KEY, KYA_API_KEY, and KYA_ADMIN_API_KEY", () => {
+    const tf = readRepoFile("terraform/main.tf");
+
+    expect(tf).toMatch(/variable\s+"kya_private_key"\s*\{[\s\S]*?sensitive\s*=\s*true/);
+    expect(tf).toMatch(/variable\s+"kya_api_key"\s*\{[\s\S]*?sensitive\s*=\s*true/);
+    expect(tf).toMatch(/variable\s+"kya_admin_api_key"\s*\{[\s\S]*?sensitive\s*=\s*true/);
+    expect(tf).toContain('"KYA_PRIVATE_KEY"          = var.kya_private_key');
+    expect(tf).toContain('"KYA_API_KEY"              = var.kya_api_key');
+    expect(tf).toContain('"KYA_ADMIN_API_KEY"        = var.kya_admin_api_key');
+  });
+
+  it("restricts ingress and configures conditional HTTPS 443 listener", () => {
+    const tf = readRepoFile("terraform/main.tf");
+
+    expect(tf).toMatch(/variable\s+"admin_cidr"\s*\{[\s\S]*?var\.admin_cidr\s*!=\s*"0\.0\.0\.0\/0"/);
+    expect(tf).toContain("source   = var.admin_cidr");
+    expect(tf).toContain('source   = "10.1.0.0/16"');
+    expect(tf).not.toContain("4021");
+    expect(tf).toMatch(/resource\s+"oci_load_balancer_listener"\s+"kya_listener_https"\s*\{[\s\S]*?count\s*=\s*var\.tls_certificate_name\s*!=\s*""\s*\?\s*1\s*:\s*0[\s\S]*?port\s*=\s*443/);
+  });
+
+  it("provides placeholder-only terraform.tfvars.example entries without hardcoded secrets", () => {
+    const tfvars = readRepoFile("terraform/terraform.tfvars.example");
+
+    expect(tfvars).toContain("container_image");
+    expect(tfvars).toContain("admin_cidr");
+    expect(tfvars).not.toMatch(/admin_cidr\s*=\s*"0\.0\.0\.0\/0"/);
+    expect(tfvars).toContain("tls_certificate_name");
+    expect(tfvars).toContain("kya_private_key");
+    expect(tfvars).toContain("kya_api_key");
+    expect(tfvars).toContain("kya_admin_api_key");
+
+    expectNoHardcodedSecrets([
+      path.join(ROOT, "terraform/main.tf"),
+      path.join(ROOT, "terraform/terraform.tfvars.example"),
+    ]);
+  });
+
+  it("allows manual multi-arch OCIR builds without :latest tags in ci.yml", () => {
+    const ciYml = readRepoFile(".github/workflows/ci.yml");
+
+    expect(ciYml).toContain("workflow_dispatch:");
+    expect(ciYml).toMatch(/build-multiarch-docker:[\s\S]*?if:\s*github\.event_name\s*==\s*'workflow_dispatch'/);
+    expect(ciYml).not.toContain(":latest");
   });
 });
