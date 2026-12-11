@@ -24,8 +24,8 @@ importers:
         specifier: ^4.13.23
         version: 4.13.23
       jose:
-        specifier: ^6.2.19
-        version: 6.2.19
+        specifier: ^6.3.0
+        version: 6.3.0
       supabase:
         specifier: ^3.5.0
         version: 3.5.0
@@ -640,8 +640,8 @@ packages:
     resolution: {integrity: sha512-1dhVQZXhcHje7798IVM+xoo/1ZdVfzOMIc8/rgVSijRK38EDqOJoGula9N/8ZI5RD8QTxNQtK/Gozpr+qUqRRA==}
     engines: {node: '>=20.0.0'}
 
-  jose@6.2.19:
-    resolution: {integrity: sha512-NnThKzdK4dJTUQOBoMB0bF3Xmw4EtbFTo4xzeLaoBwcuOdBVDQcKB3/86DUTWjVMXkZOdaqZVo2OU6DllhS+9Q==}
+  jose@6.3.0:
+    resolution: {integrity: sha512-LlJZRLi7aBKfJWPFaikQ28HrxWWDU6a0j6zW0L/N+4rpZ5zdTWuf6QlBwGlsJufZuh/rajqt1Hx4JIZ6LaSqFg==}
 
   js-sha256@0.9.0:
     resolution: {integrity: sha512-sga3MHh9sgQN2+pJ9VYZ+1LPwXOxuBJBA5nrR5/ofPfuiJBE2hnjsaN8se8JznOmGLN2p49Pe5U/ttafcs/apA==}
@@ -1271,7 +1271,7 @@ snapshots:
 
   iceberg-js@0.8.1: {}
 
-  jose@6.2.19: {}
+  jose@6.3.0: {}
 
   js-sha256@0.9.0: {}
 
@@ -1378,7 +1378,7 @@ snapshots:
   supabase@3.5.0:
     dependencies:
       eciesjs: 0.5.0
-      jose: 6.2.19
+      jose: 6.3.0
     optionalDependencies:
       '@supabase/cli-darwin-arm64': 3.5.0
       '@supabase/cli-darwin-x64': 3.5.0
