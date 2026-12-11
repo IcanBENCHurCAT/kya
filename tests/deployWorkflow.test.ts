@@ -61,17 +61,30 @@ describe("OCI E2.1.Micro GHCR Deploy Workflow & Stack Bundle", () => {
     // Stale-commit guard
     expect(yml).toContain("git ls-remote origin refs/heads/main");
 
-    // Standardized SSH secrets and graceful skip when unset
+    // Standardized SSH secrets and graceful skip with warning when unset
     expect(yml).toContain("secrets.DEPLOY_HOST");
     expect(yml).toContain("secrets.DEPLOY_SSH_KEY");
     expect(yml).toContain("secrets.DEPLOY_USER");
     expect(yml).toContain("enabled=false");
     expect(yml).toContain("steps.ssh_check.outputs.enabled == 'true'");
+    expect(yml).toContain("::warning::SSH deployment skipped");
+    expect(yml).not.toContain("::notice::DEPLOY_HOST");
 
     // Reject legacy vendor-coupled secret names
     expect(yml).not.toContain("OCI_KYA_VM_HOST");
     expect(yml).not.toContain("OCI_VM_SSH_KEY");
     expect(yml).not.toContain("OCI_VM_USER");
+  });
+
+  it("defaults deploy/oci-e2-micro/.env.kya.example to Algorand TestNet endpoints", () => {
+    const envExample = readRepoFile("deploy/oci-e2-micro/.env.kya.example");
+
+    expect(envExample).toContain(
+      "ALGORAND_NETWORK_URL=https://testnet-api.algonode.cloud",
+    );
+    expect(envExample).toContain(
+      "ALGORAND_INDEXER_URL=https://testnet-idx.algonode.cloud",
+    );
   });
 
   it("configures deploy/oci-e2-micro/docker-compose.yml with E2.1.Micro memory limits and Supabase fallback", () => {
@@ -180,5 +193,9 @@ describe("OCI Terraform Deployment Security & Secret Wiring (#318)", () => {
     expect(ciYml).toContain("workflow_dispatch:");
     expect(ciYml).toMatch(/build-multiarch-docker:[\s\S]*?if:\s*github\.event_name\s*==\s*'workflow_dispatch'/);
     expect(ciYml).not.toContain(":latest");
+    expect(ciYml).not.toContain("pending LLC formation");
+    expect(ciYml).toContain(
+      "GHCR (.github/workflows/deploy.yml) is the active deploy registry",
+    );
   });
 });
