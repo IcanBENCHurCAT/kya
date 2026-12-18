@@ -186,7 +186,8 @@ app.get("/watchlist", (c) => {
  */
 app.post("/watchlist/refresh", async (c) => {
   const watchlist = c.env?.WATCHLIST ?? getActiveWatchlist();
-  const body = (await c.req.json().catch(() => ({}))) || {};
+  const body =
+    ((await c.req.json().catch(() => ({}))) || {}) as { force?: unknown };
   const force = body.force === true;
 
   const updated = await refreshWatchlists(watchlist, force);
@@ -230,7 +231,12 @@ app.post("/watchlist/refresh", async (c) => {
 app.post("/screen", async (c) => {
   const { WATCHLIST, SCREENING_CONFIG } = c.env || {};
   const watchlist = WATCHLIST ?? getActiveWatchlist();
-  const body = (await c.req.json().catch(() => ({}))) || {};
+  const body =
+    ((await c.req.json().catch(() => ({}))) || {}) as {
+      address?: unknown;
+      beneficialOwner?: unknown;
+      config?: Partial<ScreeningConfig>;
+    };
 
   const address = body.address;
   if (
@@ -320,7 +326,11 @@ app.post("/screen", async (c) => {
 app.post("/screen/bulk", async (c) => {
   const { WATCHLIST, SCREENING_CONFIG } = c.env || {};
   const watchlist = WATCHLIST ?? getActiveWatchlist();
-  const body = (await c.req.json().catch(() => ({}))) || {};
+  const body =
+    ((await c.req.json().catch(() => ({}))) || {}) as {
+      targets?: unknown;
+      config?: Partial<ScreeningConfig>;
+    };
 
   const targets = body.targets as {
     address: string;
@@ -521,7 +531,15 @@ app.get("/audit/summary", async (c) => {
  * }
  */
 app.post("/register", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) || {};
+  const body =
+    ((await c.req.json().catch(() => ({}))) || {}) as {
+      address?: unknown;
+      ownerName?: unknown;
+      nationality?: unknown;
+      dateOfBirth?: unknown;
+      verificationMethod?: unknown;
+      altAddresses?: unknown;
+    };
 
   const address = body.address;
   const ownerName = body.ownerName;
