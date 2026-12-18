@@ -21,11 +21,11 @@
     "bcryptjs": "^3.0.3",
     "hono": "^4.13.23",
     "jose": "^6.3.0",
-    "supabase": "^3.5.0"
+    "supabase": "^3.6.0"
   },
   "devDependencies": {
     "@types/bcryptjs": "^3.0.0",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
