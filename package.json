@@ -19,7 +19,7 @@
     "@supabase/supabase-js": "^2.121.0",
     "algosdk": "^3.9.0",
     "bcryptjs": "^3.0.3",
-    "hono": "^5.0.3",
+    "hono": "^5.0.4",
     "jose": "^6.3.1",
     "supabase": "^3.6.0"
   },
